@@ -143,15 +143,15 @@ priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App
 
 /// Load the model and its tokenizer from the same artifact before starting the listener.
 /// This is the default text-capable entry for embedding the HTTP server.
-pub fn serve_model(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest, cfg: basalt.serve.ServerConfig, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+pub fn serve_model(move file: basalt.artifact.ModelFile, move req: basalt.core.LoadRequest, cfg: basalt.serve.ServerConfig, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     let tokenizer = basalt.tokenizer.load(file, basalt.core.TokenizerSpec { vocab_key: "", chat_format: "" })?
-    let engine = basalt.scheduler.start(file, req)?
+    let engine = basalt.scheduler.start(move file, move req)?
     serve_with_tokenizer(mut engine, cfg, .Some(tokenizer), family)?
 }
 
 /// Serve only explicit loopback addresses; non-loopback binding needs an
 /// authenticated deployment and a separately configured listener.
-pub fn serve(mut engine: basalt.scheduler.Engine, addr: str) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+pub fn serve(mut engine: basalt.scheduler.Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     let cfg = basalt.serve.ServerConfig.defaults()
     if addr != "127.0.0.1:8095" {
         fail basalt.core.EngineError.InvalidConfig { field: "addr", message: "use serve_config for a custom host or port" }
@@ -159,7 +159,7 @@ pub fn serve(mut engine: basalt.scheduler.Engine, addr: str) needs { std.sys.Net
     serve_config(mut engine, cfg)?
 }
 
-pub fn serve_config(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+pub fn serve_config(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
         fail basalt.core.EngineError.InvalidConfig { field: "host", message: "only loopback is supported by this listener" }
     }
@@ -168,11 +168,12 @@ pub fn serve_config(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.Serve
 }
 
 /// Install a tokenizer loaded from the same artifact before admitting text requests.
-pub fn serve_with_tokenizer(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig, tokenizer: Option<basalt.tokenizer.Tokenizer>, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+pub fn serve_with_tokenizer(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig, tokenizer: Option<basalt.tokenizer.Tokenizer>, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     if cfg.port == 0 || cfg.max_payload_bytes == 0 { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "port and body limit must be positive" } }
+    let port = cfg.port
     let state = std.sync.Shared.new_mutex(ServerState { engine: move engine, config: cfg, tokenizer, family, completed: 0, prompt_tokens: 0, generated_tokens: 0 })
     provide { Server(state) } {
-        match try http.serve(cfg.port) {
+        match try http.serve(port) {
             .Ok(_) => (),
             .Err(_) => fail basalt.core.EngineError.Http { status: 503, message: "HTTP listener failed" },
         }

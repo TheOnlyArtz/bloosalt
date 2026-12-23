@@ -167,7 +167,7 @@ priv fn emit(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } {
+pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } {
     if args.len() <= 1 || args[1] == "--help" || args[1] == "-h" {
         return emit("basalt generate --model FILE.basalt --tokens LIST [--max-new N]\nbasalt serve --config FILE\nbasalt bench|probe|quality --model FILE.basalt\n")
     }

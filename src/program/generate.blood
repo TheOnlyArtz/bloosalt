@@ -77,21 +77,34 @@ pub fn prompt_ids(file: basalt.artifact.ModelFile, o: Options) -> Vec<i32> needs
     ids
 }
 
-pub fn run_model(move file: basalt.artifact.ModelFile, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+/// Select the chat wire dialect from the artifact, never from a client-supplied model name.
+pub fn serving_family(arch: basalt.core.ModelArch) -> basalt.dialects.Family {
+    match arch {
+        .Qwen4Exp => .Qwen4,
+        .Qwen35 | .Qwen36 | .Qwen38 => .Qwen,
+        .DeepSeek41 => .DeepSeek41,
+        .Hy4Flash => .Hy4Flash,
+        .Inkling2 => .Inkling2,
+        .Ernie55 => .Ernie55,
+        .Gemma4 => .Gemma4,
+        .Glm5Next => .Glm5Next,
+    }
+}
+
+pub fn run_model(move file: basalt.artifact.ModelFile, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     if o.command == "serve" {
-        let request = load_request(o)
-        let engine = basalt.scheduler.start(move file, move request)?
-        if o.config != "" {
+        let name = basalt.artifact.metadata_string(file, "general.architecture") ?? basalt.artifact.metadata_string(file, "arch") ?? fail basalt.core.EngineError.Malformed { area: "model", message: "missing architecture" }
+        let arch = basalt.core.ModelArch.from_name(name) ?? fail basalt.core.EngineError.Unsupported { feature: "unknown server model architecture" }
+        let family = serving_family(arch)
+        let cfg = if o.config != "" {
             let text = try { std.sys.Fs.read_text(o.config) } catch {
                 _ => fail basalt.core.EngineError.Io { path: o.config.clone(), message: "cannot read server configuration" }
             }
-            let cfg = try { basalt.serve.parse_config(text) } catch {
+            try { basalt.serve.parse_config(text) } catch {
                 _ => fail basalt.core.EngineError.InvalidConfig { field: "server", message: "invalid server configuration" }
             }
-            basalt.http.serve_config(mut engine, cfg)?
-        } else {
-            basalt.http.serve(mut engine, "127.0.0.1:8095")?
-        }
+        } else { basalt.serve.ServerConfig.defaults() }
+        basalt.http.serve_model(move file, load_request(o), cfg, family)?
         return 0
     }
     if o.command == "quality" {

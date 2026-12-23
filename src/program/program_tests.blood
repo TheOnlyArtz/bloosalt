@@ -39,6 +39,16 @@ test "CPU load request preserves explicit context and KV pool" {
     assert req.rope.ext_factor == -1.0 && req.route.tail_skip == -1
 }
 
+test "serving chooses the pack dialect for each architecture" {
+    assert serving_family(.Qwen35) == .Qwen
+    assert serving_family(.Qwen4Exp) == .Qwen4
+    assert serving_family(.Hy4Flash) == .Hy4Flash
+    assert serving_family(.DeepSeek41) == .DeepSeek41
+    assert serving_family(.Ernie55) == .Ernie55
+    assert serving_family(.Gemma4) == .Gemma4
+    assert serving_family(.Glm5Next) == .Glm5Next
+}
+
 test "all twelve release shapes are registered" {
     assert shapes().len() == 12
     let id = identify("glm5-next", 46, 4096, 288)

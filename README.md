@@ -1,22 +1,9 @@
-# Bloosalt — Basalt contracts in Blood
+# Bloosalt — Basalt inference in Blood (unverified)
 
-Bloosalt is an **in-progress, pure-Blood port** of the Basalt inference engine. It is not presently an executable replacement for Basalt. The original implementation is a read-only reference; retained upstream documentation is under `docs/basalt/`, with profiles and fixtures under `data/` and `assets/`. Integration contracts and the detailed gap audit are in `docs/rewrite/CONTRACTS.md` and `docs/rewrite/IMPLEMENTATION.md`.
+This is a pure-Blood CPU implementation in progress. **Blood is not installed here; no compilation, tests, pack loading or generation has been verified.** `docs/basalt/` is reference material, not evidence of parity.
 
-The architecture registry covers Flash-Next/Qwen4-Exp, Qwen3.5/3.6/3.8 dense and MoE, DeepSeek-V4.1-Flash, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash. **Registry coverage is not inference coverage:** no family currently has a verified end-to-end forward/session path. The CLI parses arguments and can inspect a model artifact, but explicitly refuses generation. There is no running HTTP listener, model dispatcher or scheduler execution loop. Do not use this tree to serve requests or infer tokens.
+`package.blood` declares the official Blood `http`, `gguf`, `image` and test-only `verify` dependencies. `src/main.blood` enters `basalt.program.cli.run_entry`; the CLI opens an artifact, loads a tokenizer for text prompts, starts the model-backed scheduler and drains generation events. `basalt.http.serve_model` starts a tokenizer-backed loopback listener for text requests. `basalt.kernels.Backend.Cpu` provides bounded CPU buffers and kernel dispatch as the default backend. The scheduler can prefill/decode through the model dispatcher and checkpoint KV/recurrent state. Sibling `*_tests.blood` contain static fixtures only.
 
-## Source map
+Usage (requires a compatible Blood toolchain **in another environment**): `basalt generate --model FILE --prompt TEXT --max-new 16`, `basalt generate --model FILE --tokens 1,2 --token-ids`, `basalt serve --model FILE`, and `basalt bench|probe|quality --model FILE`. These are source-level entry points, not proven working commands. The server supports loopback HTTP completion/chat/messages/responses and health routes, but SSE is **buffered**, not real-time. Requests for advanced features are rejected explicitly.
 
-- `src/core/`, `src/artifact/`, `src/platform/`: metadata, GGUF and pack parsing, model descriptors, cache and storage abstractions.
-- `src/kernels/`, `src/dense/`, `src/prefill/`: selected real CPU math, quant decoding, sampling and prefill planning; `Backend` declares a device service but has no provider.
-- `src/model/`, `src/models/`: tagged family/session declarations and partial family-specific reference math and loading.
-- `src/program/`, `src/serve/`, `src/engine/`, `src/spec/`: CLI parsing, format/protocol primitives and pure scheduling/speculation components, not a connected server.
-- `src/vision/`, `src/ngram/`: selected preprocessing and lookup primitives, not an integrated multimodal inference path.
-- Sibling `*_tests.blood` files contain unit fixtures. They have **not been run**.
-
-## Toolchain and validation
-
-`package.blood` names `basalt.main`, implemented in `src/main.blood`; it declares Blood `http`, `gguf` and `image` dependencies. With a compatible toolchain in a separate environment, resolve dependencies and run `blood check`, `blood test`, then `blood build basalt.main -o basalt`. **Blood is not installed in this authoring environment and was neither installed nor executed.** The only validation here is static review. Compilation, tests, dependency/API compatibility and runtime behavior remain unverified; expect additional fixes before building. There are no C++, CUDA, Python or shell implementation files under `src/`.
-
-## Device and platform seams
-
-`basalt.kernels.Backend` describes allocations, transfers, command submission and synchronization; it currently has neither a CPU service provider nor a CUDA provider. Pure CPU helpers do not imply that service can launch arbitrary kernels. GPU allocation/launch, pinned memory and peer copies require typed FFI implementations; OS mapping/direct I/O, sockets and asynchronous task scheduling also need integration. See `docs/rewrite/IMPLEMENTATION.md` for limits and the remediation reports in `docs/rewrite/reports/`.
+Supported pack/model combinations are narrower than the ten architecture tags. Qwen4Exp, Hy4Flash and Ernie55 currently fail closed at load; the other family CPU forwards still depend on tensor layout and quantization support and have not been exercised end-to-end. Some quant formats, packed experts, vision integration, full grammar, live streaming, GPU/CUDA, FFmpeg and complete Basalt scheduling parity are missing. Hardware modes without a provider fail instead of silently using an incorrect GPU path. Do not deploy as a Basalt replacement. See `docs/rewrite/IMPLEMENTATION.md`, `docs/rewrite/CONTRACTS.md` and the area completion reports for concrete boundaries.
