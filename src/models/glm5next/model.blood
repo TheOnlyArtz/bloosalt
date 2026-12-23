@@ -1,0 +1,68 @@
+namespace basalt.models.glm5next
+
+pub struct Geometry {
+    pub blocks: i64, pub nextn: i64, pub dense_lead: i64, pub width: i64, pub vocab: i64,
+    pub heads: i64, pub qk: i64, pub value: i64, pub query_lora: i64, pub kv_lora: i64,
+    pub kda_head: i64, pub conv: i64, pub index_heads: i64, pub index_width: i64,
+    pub index_top: i64, pub pool: i64, pub experts: i64, pub used: i64,
+    pub shared: i64, pub expert_width: i64, pub dense_width: i64, pub streams: i64,
+    pub sinkhorn_steps: i64, pub context: i64
+}
+pub struct Model { pub file: basalt.artifact.ModelFile, pub geometry: Geometry }
+pub struct Session { pub position: i64, pub recurrent: Vec<Vec<f32>>, pub cells: Vec<basalt.core.ConversationKv> }
+
+priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
+    basalt.artifact.metadata_i64(file, "glm5-next.$key") ?? fail basalt.core.EngineError.Malformed { area: "glm5next", message: "missing geometry key $key" }
+}
+
+/// No borrowed metadata is retained: the model owns the validated artifact's backing bytes.
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "glm5-next" && arch != "glm5next" {
+        fail basalt.core.EngineError.Unsupported { feature: "not a glm5-next model" }
+    }
+    let blocks = number(file, "block_count")?
+    let nextn = number(file, "nextn_predict_layers")?
+    let dense_lead = number(file, "leading_dense_block_count")?
+    let width = number(file, "embedding_length")?
+    let vocab = number(file, "vocab_size")?
+    let heads = number(file, "attention.head_count")?
+    let qk = number(file, "attention.key_length_mla")?
+    let value = number(file, "attention.value_length_mla")?
+    let query_lora = number(file, "attention.q_lora_rank")?
+    let kv_lora = number(file, "attention.kv_lora_rank")?
+    let kda_head = number(file, "kda.head_dim")?
+    let conv = number(file, "ssm.conv_kernel")?
+    let index_heads = number(file, "attention.indexer.head_count")?
+    let index_width = number(file, "attention.indexer.key_length")?
+    let index_top = number(file, "attention.indexer.top_k")?
+    let pool = number(file, "attention.indexer.kpool")?
+    let experts = number(file, "expert_count")?
+    let used = number(file, "expert_used_count")?
+    let shared = number(file, "expert_shared_count")?
+    let expert_width = number(file, "expert_feed_forward_length")?
+    let dense_width = number(file, "feed_forward_length")?
+    let streams = number(file, "hyper_connection.count")?
+    let sinkhorn_steps = number(file, "hyper_connection.sinkhorn_iterations")?
+    let context = number(file, "context_length")?
+    if blocks <= nextn || nextn < 0 || dense_lead < 0 || dense_lead >= blocks - nextn ||
+        width <= 0 || vocab <= 0 || heads <= 0 || qk <= 0 || value <= 0 ||
+        query_lora <= 0 || kv_lora <= 0 || kda_head <= 0 || conv <= 0 ||
+        index_heads <= 0 || index_width <= 0 || index_top <= 0 || pool <= 0 ||
+        experts <= 0 || used <= 0 || used > experts || shared <= 0 || expert_width <= 0 ||
+        dense_width <= 0 || streams != 4 || sinkhorn_steps <= 0 || context <= 0 {
+        fail basalt.core.EngineError.Malformed { area: "glm5next", message: "incomplete or invalid KDA/MLA/mHC geometry" }
+    }
+    if req.sessions > 1 { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "GLM recurrent state permits one running slot" } }
+    let geometry = Geometry { blocks, nextn, dense_lead, width, vocab, heads, qk, value,
+        query_lora, kv_lora, kda_head, conv, index_heads, index_width, index_top, pool,
+        experts, used, shared, expert_width, dense_width, streams, sinkhorn_steps, context }
+    Model { file: move file, geometry }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if slot != 0 || req.sessions > 1 || m.geometry.blocks <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "slot", message: "GLM supports exactly one running session" }
+    }
+    Session { position: 0, recurrent: [], cells: [] }
+}

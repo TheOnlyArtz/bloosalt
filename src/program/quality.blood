@@ -10,8 +10,8 @@ pub fn logsumexp(values: [f32]) -> f64 fails { basalt.core.EngineError } {
         if v > top { top = v }
     }
     let sum: f64 = 0.0
-    for value in values { sum += std.math.exp(value.to_f64() - top) }
-    top + std.math.ln(sum)
+    for value in values { sum += std.f64.exp(value.to_f64() - top) }
+    top + std.f64.ln(sum)
 }
 
 /// Negative log likelihood for the actual target token, in nats.
@@ -33,7 +33,7 @@ pub fn row_kld(reference: [f32], candidate: [f32]) -> f64 fails { basalt.core.En
     for i in 0..reference.len {
         let lp = reference[i].to_f64() - ref_z
         let lq = candidate[i].to_f64() - alt_z
-        divergence += std.math.exp(lp) * (lp - lq)
+        divergence += std.f64.exp(lp) * (lp - lq)
     }
     divergence
 }
@@ -42,5 +42,5 @@ pub fn perplexity(nll_sum: f64, tokens: u64) -> f64 fails { basalt.core.EngineEr
     if tokens == 0 || !nll_sum.is_finite() || nll_sum < 0.0 {
         fail basalt.core.EngineError.Malformed { area: "quality", message: "invalid perplexity sample" }
     }
-    std.math.exp(nll_sum / tokens.to_f64())
+    std.f64.exp(nll_sum / tokens.to_f64())
 }

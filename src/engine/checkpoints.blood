@@ -1,0 +1,56 @@
+namespace basalt.engine
+
+/// Checkpoints are immutable snapshots; the caller stores recurrent head and KV together.
+pub struct Checkpoint {
+    pub prompt: Vec<i32>
+    pub positions: i64
+    pub cells: Vec<basalt.core.ConversationKv>
+    pub head: Vec<u8>
+    pub stamp: u64
+}
+pub struct Checkpoints { pub entries: Vec<Checkpoint>, pub byte_limit: u64, pub bytes: u64, pub next_stamp: u64 }
+
+pub fn checkpoints(byte_limit: u64) -> Checkpoints {
+    Checkpoints { entries: [], byte_limit, bytes: 0, next_stamp: 0 }
+}
+
+pub fn Checkpoint.size(c: Checkpoint) -> u64 {
+    let n = c.head.len() + c.prompt.len() * 4
+    for layer in c.cells { n += layer.key.len() + layer.value.len() }
+    n
+}
+
+/// Match only complete prefixes: a partial media checkpoint cannot be borrowed as a text-only one.
+pub fn Checkpoints.best(c: Checkpoints, prompt: Vec<i32>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.positions >= 0 && e.positions.to_u64() <= prompt.len() && e.prompt.len() >= e.positions.to_u64() {
+            let prefix = true
+            for j in 0..e.positions.to_u64() {
+                if e.prompt[j] != prompt[j] { prefix = false; break }
+            }
+            if prefix && e.positions.to_u64() > length {
+                best = .Some(i)
+                length = e.positions.to_u64()
+            }
+        }
+    }
+    best
+}
+
+/// Oldest checkpoint goes first; reject oversize snapshots without displacing existing ones.
+pub fn Checkpoints.park(mut c: Checkpoints, move entry: Checkpoint) -> bool {
+    let need = entry.size()
+    if need > c.byte_limit { return false }
+    while c.bytes > c.byte_limit - need {
+        if c.entries.len() == 0 { return false }
+        let old = c.entries.remove(0) catch { _ => return false }
+        c.bytes -= old.size()
+    }
+    c.bytes += need
+    c.entries.push(move entry)
+    c.next_stamp += 1
+    true
+}

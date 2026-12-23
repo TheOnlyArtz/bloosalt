@@ -1,0 +1,27 @@
+namespace basalt.program.serve
+
+test "a generated request preserves token order and maximum" {
+    let cmd = parse("GEN 8 14,5,21")?
+    match cmd {
+        .Generate { limit, ids, .. } => {
+            assert limit == 8
+            assert ids[0] == 14
+            assert ids[2] == 21
+        }
+        _ => assert false
+    }
+}
+
+test "slot tokens use the batch wire prefix" {
+    assert token_line(.Some(3), [21, 24]) == "BT 3 21 24"
+    assert token_line(.None, [21]) == "T 21"
+}
+
+test "prompt slices stay on the canonical grid" {
+    assert chunk(17, 70, 32, 50) == 32
+    assert chunk(32, 70, 32, 50) == 64
+}
+
+test "prefix match stops at the first differing token" {
+    assert prefix_length([1, 2, 3], [1, 2, 4]) == 2
+}

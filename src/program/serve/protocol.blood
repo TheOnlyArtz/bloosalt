@@ -1,0 +1,70 @@
+namespace basalt.program.serve
+
+pub enum Command {
+    Generate { limit: i64, ids: Vec<i32>, slot: Option<u64>, batch: bool }
+    Stop { slot: Option<u64> }
+    Probe { argument: str }
+    Stats
+    Sleep
+    Wake
+    Quit
+}
+
+priv fn decimal(text: str) -> i64 fails { basalt.core.EngineError } {
+    if text.len() == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "missing decimal number" } }
+    let value: i64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < '0' || b > '9' || value > (std.i64.MAX - (b - '0').to_i64()) / 10 {
+            fail basalt.core.EngineError.Malformed { area: "protocol", message: "invalid or overflowing decimal number" }
+        }
+        value = value * 10 + (b - '0').to_i64()
+    }
+    value
+}
+
+/// Parse the integer-token wire form; extended GENT, images and option keys require their own payload parser.
+pub fn parse(line: str) -> Command fails { basalt.core.EngineError } {
+    let fields = line.split(" ")
+    if fields.len() == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "empty command" } }
+    let name = fields[0]
+    if name == "QUIT" { return .Quit }
+    if name == "STATS" { return .Stats }
+    if name == "SLEEP" { return .Sleep }
+    if name == "WAKE" { return .Wake }
+    if name == "STOP" { return .Stop { slot: .None } }
+    if name == "PROBE" { return .Probe { argument: line.clone() } }
+    if name == "GEN" || name == "BGEN" || name == "SGEN" {
+        let batch = name == "BGEN" || name == "SGEN"
+        let off: u64 = if name == "SGEN" { 1 } else { 0 }
+        if fields.len() < off + 3 {
+            fail basalt.core.EngineError.Malformed { area: "protocol", message: "expected limit and comma-separated token ids" }
+        }
+        let slot: Option<u64> = if off == 1 { .Some(decimal(fields[1])?.to_u64()) } else { .None }
+        let limit = decimal(fields[off + 1])?
+        let ids: Vec<i32> = []
+        for part in fields[off + 2].split(",") {
+            let n = decimal(part)?
+            if n > std.i32.MAX.to_i64() {
+                fail basalt.core.EngineError.Malformed { area: "protocol", message: "token id overflows i32" }
+            }
+            ids.push(n.to_i32())
+        }
+        if ids.len() == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "no token ids" } }
+        return .Generate { limit, ids, slot, batch }
+    }
+    fail basalt.core.EngineError.Unsupported { feature: "unknown protocol command $name" }
+}
+
+pub fn token_line(slot: Option<u64>, ids: Vec<i32>) -> str {
+    let result = match slot { .Some(s) => "BT $s", .None => "T" }
+    for id in ids { result = "$result $id" }
+    result
+}
+
+pub fn done_line(slot: Option<u64>, tokens: i64, reason: str, ms: f64, windows: i64, offered: i64, accepted: i64) -> str {
+    match slot {
+        .Some(s) => "BDONE $s $tokens $reason $ms $windows $offered $accepted"
+        .None => "DONE $tokens $reason $ms $windows $offered $accepted"
+    }
+}

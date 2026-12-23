@@ -1,0 +1,27 @@
+namespace basalt.models.glm5next
+
+test "KDA applies the decayed outer product before querying" {
+    let state: Vec<f32> = [2.0, 4.0]
+    let k: Vec<f32> = [3.0]
+    let v: Vec<f32> = [2.0, 5.0]
+    let q: Vec<f32> = [2.0]
+    let (next, out) = kda_step(mut state, k, v, q, 0.5)
+    assert next == [7.0, 17.0]
+    assert out == [14.0, 34.0]
+}
+test "GLM expert routing uses sigmoid and normalises only selected experts" {
+    let logits: Vec<f32> = [0.0, 3.0, 1.0]
+    let (ids, weights) = route(logits, 2, 2.5)
+    assert ids == [1, 2]
+    assert weights[0] + weights[1] > 2.499 && weights[0] + weights[1] < 2.501
+}
+test "mHC Sinkhorn balances a positive four stream matrix" {
+    let coefficients: Vec<f32> = [2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0]
+    let balanced = sinkhorn(mut coefficients, 4, 20, 0.000001)
+    assert balanced[0] + balanced[1] + balanced[2] + balanced[3] > 0.999
+}
+test "indexer chooses the highest scoring pool" {
+    let query: Vec<f32> = [1.0, 0.0]
+    let pools: Vec<f32> = [0.0, 8.0, 3.0, 0.0, 2.0, 1.0]
+    assert select_pools(query, pools, 2, 2) == [1, 2]
+}

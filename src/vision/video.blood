@@ -1,0 +1,114 @@
+namespace basalt.vision
+
+@derive(Copy)
+pub struct VideoOptions {
+    pub fps: f64 = 2.0,
+    pub min_frames: u64 = 4,
+    pub max_frames: u64 = 768,
+    pub max_tokens: u64 = 8192,
+    pub min_volume: u64 = 4096,
+    pub group_tokens: u64 = 4096,
+}
+
+pub fn VideoOptions.default() -> VideoOptions { VideoOptions {} }
+
+priv fn nearest_even(x: f64) -> u64 {
+    let i = x.floor().to_u64()
+    if x - i.to_f64() > 0.5 || (x - i.to_f64() == 0.5 && i % 2 == 1) { i + 1 } else { i }
+}
+
+pub fn sample_indices(total: u64, src_fps: f64, opts: VideoOptions) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    if total == 0 || opts.fps <= 0.0 || opts.max_frames == 0 { return indices }
+    let rate = if src_fps > 0.0 { src_fps } else { 24.0 }
+    let requested = (total.to_f64() / rate * opts.fps).to_u64()
+    let n = std.u64.min(total, std.u64.min(opts.max_frames, std.u64.max(opts.min_frames, requested)))
+    for i in 0..n {
+        if n == 1 { indices.push(0) }
+        else if i + 1 == n { indices.push(total - 1) }
+        else { indices.push(nearest_even(i.to_f64() * (total - 1).to_f64() / (n - 1).to_f64())) }
+    }
+    indices
+}
+
+pub fn group_times(indices: [u64], src_fps: f64) -> Vec<f64> {
+    let times: Vec<f64> = []
+    let rate = if src_fps > 0.0 { src_fps } else { 24.0 }
+    for i in 0..(indices.len() + 1) / 2 {
+        let a = indices[2 * i].to_f64() / rate
+        let b = indices[std.u64.min(2 * i + 1, indices.len() - 1)].to_f64() / rate
+        times.push((a + b) / 2.0)
+    }
+    times
+}
+
+pub fn fit_video(frames: u64, w: u64, h: u64, opts: VideoOptions) -> Size {
+    if frames == 0 || w == 0 || h == 0 || opts.max_tokens == 0 || opts.group_tokens == 0 { return Size { w: 0, h: 0 } }
+    let f: u64 = 32
+    let hh = h.to_f64()
+    let ww = w.to_f64()
+    if h < f || w < f {
+        let scale = std.f64.max(f.to_f64() / hh, f.to_f64() / ww)
+        hh = (hh * scale).to_u64().to_f64()
+        ww = (ww * scale).to_u64().to_f64()
+    }
+    if std.f64.max(hh, ww) / std.f64.min(hh, ww) > 200.0 { return Size { w: 0, h: 0 } }
+    let t = ((frames + 1) / 2) * 2
+    let volume = t.to_f64() * hh * ww
+    let limit = opts.max_tokens.to_f64() * 2048.0
+    let wb = nearest_even(ww / 32.0) * f
+    let hb = nearest_even(hh / 32.0) * f
+    if (t * wb * hb).to_f64() > limit {
+        let beta = (volume / limit).sqrt()
+        wb = std.u64.max(f, (ww / beta / 32.0).floor().to_u64() * f)
+        hb = std.u64.max(f, (hh / beta / 32.0).floor().to_u64() * f)
+    } else if t * wb * hb < opts.min_volume {
+        let beta = (opts.min_volume.to_f64() / volume).sqrt()
+        wb = std.u64.max(f, (ww * beta / 32.0).ceil().to_u64() * f)
+        hb = std.u64.max(f, (hh * beta / 32.0).ceil().to_u64() * f)
+    }
+    while wb / f * (hb / f) > opts.group_tokens {
+        let beta = (wb.to_f64() * hb.to_f64() / (opts.group_tokens * f * f).to_f64()).sqrt()
+        let w2 = std.u64.max(f, (wb.to_f64() / beta / 32.0).floor().to_u64() * f)
+        let h2 = std.u64.max(f, (hb.to_f64() / beta / 32.0).floor().to_u64() * f)
+        if w2 == wb && h2 == hb {
+            if hb > wb { hb -= f } else { wb -= f }
+        } else {
+            wb = w2
+            hb = h2
+        }
+    }
+    Size { w: wb, h: hb }
+}
+
+/// Frame-major RGB input, pairs in temporal order. Last odd frame repeats.
+/// Output patch order is group, merge cell, dy/dx, channel, time, row, column.
+pub fn patchify_video(frames: [u8], n: u64, canvas: Size, g: Geometry) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let p = g.patch
+    let m = g.merge
+    if n == 0 || p == 0 || m == 0 || canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 || frames.len() != n * canvas.w * canvas.h * 3 { return out }
+    let frame_size = canvas.w * canvas.h * 3
+    for group in 0..(n + 1) / 2 {
+        for yb in 0..canvas.h / (p * m) {
+            for xb in 0..canvas.w / (p * m) {
+                for dy in 0..m {
+                    for dx in 0..m {
+                        for c in 0..3 {
+                            for t in 0..2 {
+                                let frame = std.u64.min(2 * group + t, n - 1)
+                                for y in 0..p {
+                                    for x in 0..p {
+                                        let px = ((yb * m + dy) * p + y) * canvas.w + (xb * m + dx) * p + x
+                                        out.push((frames[frame * frame_size + px * 3 + c].to_f32() - 127.5) / 127.5)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

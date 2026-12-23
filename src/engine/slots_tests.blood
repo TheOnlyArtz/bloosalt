@@ -1,0 +1,33 @@
+namespace basalt.engine
+
+priv fn sample() -> basalt.core.SamplingParams {
+    basalt.core.SamplingParams { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0, seed: 1 }
+}
+
+test "queued requests cannot overtake an older request" {
+    let slots = new_slots(2, 64)?
+    let first = slots.enqueue([1, 2], sample(), 8)?
+    let second = slots.enqueue([3], sample(), 8)?
+    assert slots.next_waiting() == .Some(first)
+    assert !slots.admit(second, 0)
+    assert slots.admit(first, 0)
+    assert slots.next_waiting() == .Some(second)
+}
+
+test "preempting releases a slot without losing the prompt offset" {
+    let slots = new_slots(1, 64)?
+    let first = slots.enqueue([1, 2], sample(), 8)?
+    assert slots.admit(first, 0)
+    assert slots.preempt(first, [], [4, 5])
+    assert slots.next_waiting() == .Some(first)
+    assert slots.free_slot() == .Some(0)
+    assert slots.requests[0].state_head.len() == 2
+}
+
+test "checkpoints choose the longest matching complete prefix" {
+    let cache = checkpoints(100)
+    let entry = Checkpoint { prompt: [1, 2, 3], positions: 2, cells: [], head: [1], stamp: 0 }
+    assert cache.park(move entry)
+    assert cache.best([1, 2, 4]) == .Some(0)
+    assert cache.best([1, 7, 4]) == .None
+}

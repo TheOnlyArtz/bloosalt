@@ -1,0 +1,60 @@
+namespace basalt.vision
+
+@derive(Copy)
+pub struct MediaGrid {
+    pub rows: u64,
+    pub nx: u64,
+    pub ny: u64,
+}
+
+pub struct PositionGrid {
+    pub positions: Vec<i32>,
+    pub runs: Vec<u64>,
+}
+
+/// Qwen3-VL get_rope_index: text advances all axes; media advances t once
+/// and h/w by merged-grid coordinates. Returns None on mismatched pad runs.
+pub fn mrope_positions(ids: [i64], pads: [i64], grids: [MediaGrid], cells: u64) -> Option<PositionGrid> {
+    if cells < ids.len() { return .None }
+    let positions: Vec<i32> = [0 for _ in 0..cells * 3]
+    let runs: Vec<u64> = []
+    let at: u64 = 0
+    let index: u64 = 0
+    let position: i64 = 0
+    while at < ids.len() {
+        let pad = false
+        for token in pads { if ids[at] == token { pad = true; break } }
+        if !pad {
+            for axis in 0..3 { positions[at * 3 + axis] = position.to_i32() }
+            position += 1
+            at += 1
+            continue
+        }
+        if index >= grids.len() { return .None }
+        let grid = grids[index]
+        if grid.rows == 0 || grid.nx == 0 || grid.ny == 0 || grid.rows > ids.len() - at { return .None }
+        for j in 0..grid.rows {
+            let is_pad = false
+            for token in pads { if ids[at + j] == token { is_pad = true; break } }
+            if !is_pad { return .None }
+        }
+        runs.push(at)
+        for j in 0..grid.rows {
+            positions[(at + j) * 3] = position.to_i32()
+            positions[(at + j) * 3 + 1] = (position + (j / grid.nx).to_i64()).to_i32()
+            positions[(at + j) * 3 + 2] = (position + (j % grid.nx).to_i64()).to_i32()
+        }
+        at += grid.rows
+        index += 1
+        position += std.u64.max(grid.nx, grid.ny).to_i64()
+    }
+    if index != grids.len() { return .None }
+    if ids.len() > 0 {
+        for token in pads { if ids[ids.len() - 1] == token { return .None } }
+    }
+    for i in ids.len()..cells {
+        let p = (position + (i - ids.len()).to_i64()).to_i32()
+        for axis in 0..3 { positions[i * 3 + axis] = p }
+    }
+    .Some(PositionGrid { positions, runs })
+}

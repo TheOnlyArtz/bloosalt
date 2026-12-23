@@ -1,6 +1,6 @@
 namespace basalt
 
 /// CLI owns argument parsing and the exit code.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     basalt.program.cli.run_entry(std.os.args())
 }

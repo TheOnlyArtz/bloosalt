@@ -1,0 +1,76 @@
+namespace basalt.program.serve
+
+@derive(Copy, Eq)
+pub enum EventKind { Token, Waiting, Yielded, Done, Error, Prompt, Preempted }
+pub struct Event { pub id: u64, pub kind: EventKind, pub token: Option<i32>, pub detail: str, pub position: i64 }
+
+/// A plan is computed before touching a session: refuse preserves both position and KV.
+pub fn chunk(read: i64, length: i64, grid: i64, budget: i64) -> i64 {
+    if read >= length || budget <= 0 { return read }
+    let end = if length - read < budget { length } else { read + budget }
+    basalt.engine.next_grid_end(read, end, grid)
+}
+
+pub struct Commit { pub request: basalt.engine.Request, pub events: Vec<Event> }
+
+/// A committed window's first token is a verifier result; only accepted drafts are appended.
+pub fn commit(mut r: basalt.engine.Request, result: basalt.core.Result, eos: Vec<i32>) -> Commit fails { basalt.core.EngineError } {
+    let out: Vec<Event> = []
+    if result.status == .Refused {
+        out.push(Event { id: r.id, kind: .Waiting, token: .None, detail: result.message.clone(), position: r.read + r.produced })
+        return Commit { request: r, events: out }
+    }
+    if result.status != .Ok {
+        r.phase = .Failed
+        r.finish = result.message.clone()
+        out.push(Event { id: r.id, kind: .Error, token: .None, detail: result.message.clone(), position: r.read + r.produced })
+        return Commit { request: r, events: out }
+    }
+    let ids: Vec<i32> = []
+    for t in result.row_tokens { ids.push(t) }
+    if ids.len() == 0 {
+        if result.next_token is .Some(t) { ids.push(t) }
+    }
+    if ids.len() == 0 { fail basalt.core.EngineError.Internal { message: "accepted decode returned no token" } }
+    let count = result.tree_accepted ?? 0
+    if count < 0 || count.to_u64() > ids.len() - 1 {
+        fail basalt.core.EngineError.Malformed { area: "draft acceptance", message: "exceeds verifier rows" }
+    }
+    r.offered += (ids.len() - 1).to_i64()
+    r.accepted += count.to_i64()
+    let keep = count.to_u64() + 1
+    for i in 0..keep {
+        if r.produced >= r.maximum { break }
+        let t = ids[i]
+        let stop = false
+        for ending in eos { if ending == t { stop = true } }
+        if stop {
+            r.phase = .Finished
+            r.finish = "stop"
+            break
+        }
+        r.history.push(t)
+        out.push(Event { id: r.id, kind: .Token, token: .Some(t), detail: "", position: r.read + r.produced })
+        r.produced += 1
+    }
+    if r.produced >= r.maximum && r.phase != .Finished {
+        r.phase = .Finished
+        r.finish = "length"
+    }
+    if r.phase == .Finished {
+        out.push(Event { id: r.id, kind: .Done, token: .None, detail: r.finish.clone(), position: r.read + r.produced })
+    }
+    Commit { request: r, events: out }
+}
+
+/// Long reads relinquish their turn only at a canonical grid boundary.
+pub fn should_yield(read: i64, grid: i64, pending: i64, shortest: i64) -> bool {
+    grid > 0 && read > 0 && read % grid == 0 && pending > 0 && shortest >= 0 && shortest < pending
+}
+
+pub fn prefix_length(a: Vec<i32>, b: Vec<i32>) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}

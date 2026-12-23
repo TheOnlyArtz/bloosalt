@@ -1,0 +1,25 @@
+namespace basalt.vision
+
+test "sampling preserves first and last frame" {
+    let ids = basalt.vision.sample_indices(9, 9.0, basalt.vision.VideoOptions.default())
+    assert ids.len() == 4
+    assert ids[0] == 0
+    assert ids[3] == 8
+}
+
+test "single frame has zero index and repeated group timestamp" {
+    let ids = basalt.vision.sample_indices(1, 24.0, basalt.vision.VideoOptions.default())
+    assert ids.len() == 1
+    let times = basalt.vision.group_times(ids, 24.0)
+    assert times.len() == 1
+    assert times[0] == 0.0
+}
+
+test "odd video repeats final frame at the temporal tap" {
+    let g = basalt.vision.Geometry { patch: 1, merge: 1, min_tokens: 1, max_tokens: 4 }
+    let pixels: Vec<u8> = [0, 128, 255]
+    let rows = basalt.vision.patchify_video(pixels, 1, basalt.vision.Size { w: 1, h: 1 }, g)
+    assert rows.len() == 6
+    assert rows[0] == rows[1]
+    assert rows[2] == rows[3]
+}

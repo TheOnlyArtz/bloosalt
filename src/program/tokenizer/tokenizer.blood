@@ -30,7 +30,8 @@ pub fn unspell(key: str) -> Vec<u8> {
         if i + width > s.len() { break }
         if width == 1 { out.push(s[i]); i += 1; continue }
         let code: u32 = if width == 2 { ((cp & 31) << 6) | (s[i + 1].to_u32() & 63) } else if width == 3 { ((cp & 15) << 12) | ((s[i + 1].to_u32() & 63) << 6) | (s[i + 2].to_u32() & 63) } else { ((cp & 7) << 18) | ((s[i + 1].to_u32() & 63) << 12) | ((s[i + 2].to_u32() & 63) << 6) | (s[i + 3].to_u32() & 63) }
-        if code >= 256 && code < 324 {
+        if (code >= 161 && code <= 172) || (code >= 174 && code <= 255) { out.push(code.to_u8()) }
+        else if code >= 256 && code < 324 {
             let count: u32 = 0
             let b: u32 = 0
             while b < 256 {
@@ -62,7 +63,7 @@ pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre
     for _ in 0..256 { byte_ids.push(-1) }
     for i in 0..tokens.len() {
         let ty = if i < types.len() { types[i] } else { 0 }
-        let bytes = if ty == 3 || ty == 4 { std.slice.to_vec(tokens[i].to_bytes()) } else { unspell(tokens[i]) }
+        let bytes: Vec<u8> = if ty == 3 || ty == 4 { std.slice.to_vec(tokens[i]) } else { unspell(tokens[i]) }
         if sentencepiece && ty == 6 {
             let name: [u8] = tokens[i]
             if name.len() != 6 || name[0] != '<' || name[1] != '0' || name[2] != 'x' || name[5] != '>' || hex_digit(name[3]) < 0 || hex_digit(name[4]) < 0 { fail basalt.core.EngineError.Tokenizer { message: "invalid byte fallback" } }
@@ -76,7 +77,9 @@ pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre
     if !sentencepiece {
         for b in 0..256 {
             let one: Vec<u8> = [b.to_u8()]
-            t.byte_ids[b] = find_id(t, one)
+            for j in 0..t.raw.len() {
+                if t.kinds[j] != 3 && t.kinds[j] != 4 && std.slice.eq(t.raw[j], one) { t.byte_ids[b] = j.to_i32(); break }
+            }
         }
     }
     for line in merge_lines {
@@ -140,10 +143,8 @@ pub fn encode_segments(t: Tokenizer, segments: [Segment]) -> Vec<i32> fails { ba
         while at < text.len() {
             let hit: i32 = -1
             let size: u64 = 0
-            if segment.allow_special {
-                for i in 0..t.raw.len() {
-                    if (t.kinds[i] == 3 || t.kinds[i] == 4) && t.raw[i].len() > size && t.raw[i].len() <= text.len() - at && std.slice.eq(t.raw[i], text[at..at + t.raw[i].len()]) { hit = i.to_i32(); size = t.raw[i].len() }
-                }
+            for i in 0..t.raw.len() {
+                    if (t.kinds[i] == 4 || (segment.allow_special && t.kinds[i] == 3)) && t.raw[i].len() > size && t.raw[i].len() <= text.len() - at && std.slice.eq(t.raw[i], text[at..at + t.raw[i].len()]) { hit = i.to_i32(); size = t.raw[i].len() }
             }
             if hit >= 0 {
                 merge_piece(t, text[start..at], mut out)

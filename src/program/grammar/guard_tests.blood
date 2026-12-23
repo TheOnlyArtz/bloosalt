@@ -1,0 +1,14 @@
+namespace basalt.grammar
+
+test "a GBNF literal parses escaped characters" {
+    let t = basalt.tokenizer.Tokenizer { raw: [b"a"], kinds: [0], merges: [], byte_ids: [], pre: "qwen35", ignore_merges: false, sentencepiece: false }
+    let g = literal_grammar("root ::= \"a\\n\" | \"b\"", t)?
+    assert std.slice.eq(g.alternatives[0], b"a\n")
+    assert std.slice.eq(g.alternatives[1], b"b")
+}
+test "a guard permits a byte prefix and rejects an unrelated token" {
+    let t = basalt.tokenizer.Tokenizer { raw: [b"a", b"b", b"c"], kinds: [0, 0, 0], merges: [], byte_ids: [], pre: "qwen35", ignore_merges: false, sentencepiece: false }
+    let g = literal_grammar("root ::= \"ab\"", t.clone())?
+    let m = mask(g, t)?
+    assert m[0] == 0.0 && m[1] < 0.0 && m[2] < 0.0
+}

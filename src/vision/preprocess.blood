@@ -1,0 +1,214 @@
+namespace basalt.vision
+
+/// RGB, tightly interleaved, three bytes per pixel.
+pub struct Image {
+    pub w: u64,
+    pub h: u64,
+    pub rgb: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct Size { pub w: u64, pub h: u64 }
+
+@derive(Copy)
+pub struct Geometry {
+    pub patch: u64 = 16,
+    pub merge: u64 = 2,
+    pub min_tokens: u64 = 64,
+    pub max_tokens: u64 = 4096,
+}
+
+pub fn Geometry.default() -> Geometry { Geometry {} }
+
+/// A P6 PPM reader; accepts whitespace/comments in the header, requires maxval 255.
+/// Rejects overlarge dimensions before allocating the RGB buffer.
+pub fn decode_ppm(bytes: [u8], max_pixels: u64) -> Option<Image> {
+    let at: u64 = 0
+    let magic = ppm_number(bytes, mut at)?
+    if magic != 6 { return .None }
+    let w = ppm_number(bytes, mut at)?
+    let h = ppm_number(bytes, mut at)?
+    let maxval = ppm_number(bytes, mut at)?
+    if w == 0 || h == 0 || w > max_pixels / h || maxval != 255 || at >= bytes.len() { return .None }
+    // The final header delimiter is exactly one byte (possibly CRLF).
+    if bytes[at] != ' ' && bytes[at] != '\n' && bytes[at] != '\r' && bytes[at] != '\t' { return .None }
+    at += 1
+    if bytes[at - 1] == '\r' && at < bytes.len() && bytes[at] == '\n' { at += 1 }
+    if at > bytes.len() || w * h > std.u64.MAX / 3 { return .None }
+    let n = w * h * 3
+    if n > bytes.len() - at { return .None }
+    let rgb: Vec<u8> = [bytes[at + i] for i in 0..n]
+    .Some(Image { w, h, rgb })
+}
+
+priv fn ppm_number(bytes: [u8], mut at: u64) -> Option<u64> {
+    while at < bytes.len() {
+        if bytes[at] == '#' {
+            while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+        } else if bytes[at] == ' ' || bytes[at] == '\n' || bytes[at] == '\r' || bytes[at] == '\t' {
+            at += 1
+        } else { break }
+    }
+    if at >= bytes.len() || bytes[at] < '0' || bytes[at] > '9' { return .None }
+    let n: u64 = 0
+    while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' {
+        let digit = (bytes[at] - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+        at += 1
+    }
+    .Some(n)
+}
+
+/// Premultiplied alpha over a constant RGB background, rounded to nearest integer.
+pub fn composite_alpha(rgba: [u8], background: [u8]) -> Option<Image> {
+    if rgba.len() % 4 != 0 || background.len() != 3 { return .None }
+    let rgb: Vec<u8> = []
+    for i in 0..rgba.len() / 4 {
+        let a = rgba[i * 4 + 3].to_u64()
+        for c in 0..3 {
+            let v = (rgba[i * 4 + c].to_u64() * a + background[c].to_u64() * (255 - a) + 127) / 255
+            rgb.push(v.to_u8())
+        }
+    }
+    .Some(Image { w: rgba.len() / 4, h: 1, rgb })
+}
+
+/// Python's round-half-to-even for nonnegative smart-resize coordinates.
+priv fn round_even(x: f64) -> u64 {
+    let base = x.floor().to_u64()
+    let fraction = x - base.to_f64()
+    if fraction > 0.5 || (fraction == 0.5 && base % 2 == 1) { base + 1 } else { base }
+}
+
+pub fn fit_size(w: u64, h: u64, g: Geometry) -> Size {
+    if w == 0 || h == 0 || g.patch == 0 || g.merge == 0 || g.max_tokens == 0 { return Size { w: 0, h: 0 } }
+    let f = g.patch * g.merge
+    let min_area = g.min_tokens.to_f64() * f.to_f64() * f.to_f64()
+    let max_area = g.max_tokens.to_f64() * f.to_f64() * f.to_f64()
+    let wb = std.u64.max(f, round_even(w.to_f64() / f.to_f64()) * f)
+    let hb = std.u64.max(f, round_even(h.to_f64() / f.to_f64()) * f)
+    if wb.to_f64() * hb.to_f64() > max_area {
+        let beta = (h.to_f64() * w.to_f64() / max_area).sqrt()
+        wb = std.u64.max(f, (w.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+        hb = std.u64.max(f, (h.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+    } else if wb.to_f64() * hb.to_f64() < min_area {
+        let beta = (min_area / (w.to_f64() * h.to_f64())).sqrt()
+        wb = std.u64.max(f, (w.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
+        hb = std.u64.max(f, (h.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
+    }
+    while (wb / f) * (hb / f) > g.max_tokens {
+        if wb == f && hb == f { break }
+        if hb == f { wb = std.u64.max(f, g.max_tokens * f) }
+        else if wb == f { hb = std.u64.max(f, g.max_tokens * f) }
+        else {
+            let beta = (wb.to_f64() * hb.to_f64() / max_area).sqrt()
+            let w2 = std.u64.max(f, (wb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+            let h2 = std.u64.max(f, (hb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+            if w2 == wb && h2 == hb {
+                if hb > wb { hb -= f } else { wb -= f }
+            } else {
+                wb = w2
+                hb = h2
+            }
+        }
+    }
+    Size { w: wb, h: hb }
+}
+
+pub fn padded_canvas(w: u64, h: u64, g: Geometry) -> Size {
+    let f = g.patch * g.merge
+    if f == 0 { return Size { w: 0, h: 0 } }
+    Size { w: ((w + f - 1) / f) * f, h: ((h + f - 1) / f) * f }
+}
+
+priv fn cubic(x: f64) -> f64 {
+    let a = if x < 0.0 { -x } else { x }
+    if a < 1.0 { (1.5 * a - 2.5) * a * a + 1.0 }
+    else if a < 2.0 { -0.5 * ((a - 5.0) * a + 8.0) * a + 2.0 }
+    else { 0.0 }
+}
+
+/// Separable Pillow/torchvision bicubic with antialiasing on downsample.
+/// Each pass rounds to 8-bit before the next, as Basalt does.
+pub fn resize_bicubic_to(src: Image, w: u64, h: u64) -> Image {
+    if w == 0 || h == 0 || src.w == 0 || src.h == 0 || src.rgb.len() != src.w * src.h * 3 {
+        return Image { w: 0, h: 0, rgb: [] }
+    }
+    let mid = resample_axis(src.rgb, src.w, src.h, w, true)
+    let rgb = resample_axis(mid, w, src.h, h, false)
+    Image { w, h, rgb }
+}
+
+priv fn resample_axis(input: [u8], iw: u64, ih: u64, out: u64, horizontal: bool) -> Vec<u8> {
+    let old = if horizontal { iw } else { ih }
+    let ow = if horizontal { out } else { iw }
+    let oh = if horizontal { ih } else { out }
+    let dst: Vec<u8> = []
+    let scale = old.to_f64() / out.to_f64()
+    let filter_scale = std.f64.max(1.0, scale)
+    let support = 2.0 * filter_scale
+    for y in 0..oh {
+        for x in 0..ow {
+            let o = if horizontal { x } else { y }
+            let center = (o.to_f64() + 0.5) * scale
+            let first = std.f64.max(0.0, center - support + 0.5).floor().to_u64()
+            let last = std.f64.min(old.to_f64(), center + support + 0.5).floor().to_u64()
+            let weights: Vec<f64> = []
+            let sum = 0.0
+            for j in first..last {
+                let v = cubic((j.to_f64() - center + 0.5) / filter_scale)
+                weights.push(v)
+                sum += v
+            }
+            for c in 0..3 {
+                let acc: i64 = 1 << 21
+                for j in first..last {
+                    let sx = if horizontal { j } else { x }
+                    let sy = if horizontal { y } else { j }
+                    let v = if sum == 0.0 { weights[j - first] } else { weights[j - first] / sum }
+                    let q = if v < 0.0 { (v * 4194304.0 - 0.5).to_i64() } else { (v * 4194304.0 + 0.5).to_i64() }
+                    acc += input[(sy * iw + sx) * 3 + c].to_i64() * q
+                }
+                let value = acc >> 22
+                dst.push(std.i64.max(0, std.i64.min(255, value)).to_u8())
+            }
+        }
+    }
+    dst
+}
+
+pub fn normalize_planar(canvas: Image) -> Vec<f32> {
+    let n = canvas.w * canvas.h
+    let out: Vec<f32> = [0.0 for _ in 0..n * 3]
+    for i in 0..n {
+        for c in 0..3 { out[c * n + i] = (canvas.rgb[i * 3 + c].to_f32() - 127.5) / 127.5 }
+    }
+    out
+}
+
+/// Merge-group-major, then dy/dx, channel, local row, local column.
+pub fn patchify(planar: [f32], canvas: Size, g: Geometry) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let p = g.patch
+    let m = g.merge
+    if p == 0 || m == 0 || canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 || planar.len() != canvas.w * canvas.h * 3 { return out }
+    for yb in 0..canvas.h / p / m {
+        for xb in 0..canvas.w / p / m {
+            for dy in 0..m {
+                for dx in 0..m {
+                    for c in 0..3 {
+                        for ky in 0..p {
+                            for kx in 0..p {
+                                let x = (xb * m + dx) * p + kx
+                                let y = (yb * m + dy) * p + ky
+                                out.push(planar[c * canvas.w * canvas.h + y * canvas.w + x])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

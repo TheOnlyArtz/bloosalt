@@ -1,0 +1,117 @@
+namespace basalt.engine
+
+@derive(Copy, Eq)
+pub enum Phase { Queued, Reading, Decoding, Swapped, Finished, Cancelled, Failed }
+
+pub struct Request {
+    pub id: u64
+    pub prompt: Vec<i32>
+    pub history: Vec<i32>
+    pub params: basalt.core.SamplingParams
+    pub maximum: i64
+    pub read: i64
+    pub produced: i64
+    pub slot: Option<u64>
+    pub phase: Phase
+    pub cells: Vec<basalt.core.ConversationKv>
+    pub state_head: Vec<u8>
+    pub finish: str
+    pub offered: i64
+    pub accepted: i64
+}
+
+pub struct Slots {
+    pub requests: Vec<Request>
+    pub capacity: u64
+    pub next_id: u64
+    pub preemptions: u64
+    pub context: i64
+}
+
+pub fn new_slots(capacity: u64, context: i64) -> Slots fails { basalt.core.EngineError } {
+    if capacity == 0 || context <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "max-running", message: "slots and context must be positive" }
+    }
+    Slots { requests: [], capacity, next_id: 1, preemptions: 0, context }
+}
+
+pub fn Slots.enqueue(mut slots: Slots, prompt: Vec<i32>, params: basalt.core.SamplingParams, maximum: i64) -> u64 fails { basalt.core.EngineError } {
+    if prompt.len() == 0 || maximum < 0 || prompt.len() > slots.context.to_u64() {
+        fail basalt.core.EngineError.InvalidConfig { field: "prompt", message: "empty, negative limit or exceeds context" }
+    }
+    if slots.next_id == std.u64.MAX { fail basalt.core.EngineError.Overflow { operation: "request sequence" } }
+    let id = slots.next_id
+    slots.next_id += 1
+    slots.requests.push(Request { id, prompt, history: [], params, maximum, read: 0, produced: 0, slot: .None, phase: .Queued, cells: [], state_head: [], finish: "", offered: 0, accepted: 0 })
+    id
+}
+
+/// No new request passes a swapped one or an older queued request. The caller checks KV room before binding.
+pub fn Slots.next_waiting(slots: Slots) -> Option<u64> {
+    for r in slots.requests {
+        if r.phase == .Swapped { return .Some(r.id) }
+    }
+    for r in slots.requests {
+        if r.phase == .Queued { return .Some(r.id) }
+    }
+    .None
+}
+
+pub fn Slots.free_slot(slots: Slots) -> Option<u64> {
+    for candidate in 0..slots.capacity {
+        let used = false
+        for r in slots.requests {
+            if r.slot == .Some(candidate) && (r.phase == .Reading || r.phase == .Decoding) { used = true }
+        }
+        if !used { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Preserve the saved running state and all cells while swapping; no re-prefill on resume.
+pub fn Slots.preempt(mut slots: Slots, id: u64, cells: Vec<basalt.core.ConversationKv>, head: Vec<u8>) -> bool {
+    for r in mut slots.requests {
+        if r.id == id && (r.phase == .Reading || r.phase == .Decoding) {
+            r.cells = cells
+            r.state_head = head
+            r.phase = .Swapped
+            r.slot = .None
+            slots.preemptions += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn Slots.admit(mut slots: Slots, id: u64, slot: u64) -> bool {
+    if slot >= slots.capacity || slots.free_slot() != .Some(slot) || slots.next_waiting() != .Some(id) { return false }
+    for r in mut slots.requests {
+        if r.id == id {
+            r.slot = .Some(slot)
+            r.phase = if r.read < r.prompt.len().to_i64() { .Reading } else { .Decoding }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Slots.cancel(mut slots: Slots, id: u64) -> bool {
+    for r in mut slots.requests {
+        if r.id == id && r.phase != .Finished && r.phase != .Failed {
+            r.phase = .Cancelled
+            r.finish = "cancelled"
+            r.slot = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Preempt newest active request first, retaining the oldest to make progress.
+pub fn Slots.newest_active(slots: Slots) -> Option<u64> {
+    let newest: Option<u64> = .None
+    for r in slots.requests {
+        if r.phase == .Reading || r.phase == .Decoding { newest = .Some(r.id) }
+    }
+    newest
+}

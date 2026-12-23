@@ -18,7 +18,10 @@ pub fn cache_bytes(positions: u64, fp8: bool) -> u64 fails { basalt.core.EngineE
 
 pub fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 { 1.0 / (1.0 + std.f32.exp(-x)) }
-    else { let e = std.f32.exp(x); e / (1.0 + e) }
+    else {
+        let e = std.f32.exp(x)
+        e / (1.0 + e)
+    }
 }
 
 /// SiTU gate/up clamp then SiLU gate, as in ERNIE MXFP4 expert kernels.
@@ -42,7 +45,8 @@ pub fn route(logits: [f32], bias: [f32], scales: [f32], resident: [bool], top_k:
     for e in 0..n {
         let score = sigmoid(logits[e]) + sigmoid(logits[n + e])
         scores.push(score)
-        select.push(score + bias[e] + if prior > 0.0 && resident[e] { prior } else { 0.0 })
+        let boost = if prior > 0.0 && resident[e] { prior } else { 0.0 }
+        select.push(score + bias[e] + boost)
     }
     let ids: Vec<u64> = []
     for rank in 0..top_k {
@@ -81,24 +85,40 @@ pub fn mhc_coefficients(mix: [f32], energy: f32, flat: u64, scales: [f32], base:
         let highest = -std.f32.INFINITY
         for c in 0..4 { if out[8 + r * 4 + c] > highest { highest = out[8 + r * 4 + c] } }
         let sum: f32 = 0.0
-        for c in 0..4 { let i = 8 + r * 4 + c; out[i] = std.f32.exp(out[i] - highest); sum += out[i] }
-        for c in 0..4 { let i = 8 + r * 4 + c; out[i] = out[i] / sum + hc_eps }
+        for c in 0..4 {
+            let i = 8 + r * 4 + c
+            out[i] = std.f32.exp(out[i] - highest)
+            sum += out[i]
+        }
+        for c in 0..4 {
+            let i = 8 + r * 4 + c
+            out[i] = out[i] / sum + hc_eps
+        }
     }
     for c in 0..4 {
         let sum: f32 = hc_eps
         for r in 0..4 { sum += out[8 + r * 4 + c] }
-        for r in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+        for r in 0..4 {
+            let i = 8 + r * 4 + c
+            out[i] /= sum
+        }
     }
     for it in 1..iterations {
         for r in 0..4 {
             let sum: f32 = hc_eps
             for c in 0..4 { sum += out[8 + r * 4 + c] }
-            for c in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+            for c in 0..4 {
+                let i = 8 + r * 4 + c
+                out[i] /= sum
+            }
         }
         for c in 0..4 {
             let sum: f32 = hc_eps
             for r in 0..4 { sum += out[8 + r * 4 + c] }
-            for r in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+            for r in 0..4 {
+                let i = 8 + r * 4 + c
+                out[i] /= sum
+            }
         }
     }
     out

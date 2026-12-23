@@ -18,7 +18,21 @@ priv fn number(file: basalt.artifact.ModelFile, suffix: str) -> i64 fails { basa
 priv fn optional(file: basalt.artifact.ModelFile, suffix: str) -> i64 {
     basalt.artifact.metadata_i64(file, "gemma4.$suffix") ?? 0
 }
-/// GGUF geometry; unlike pack geometry its floating scalars must be materialized by the artifact reader.
+priv fn real(file: basalt.artifact.ModelFile, suffix: str) -> f32 fails { basalt.core.EngineError } {
+    let key = "gemma4.$suffix"
+    for entry in file.metadata {
+        if entry.key == key {
+            if entry.value is .Other { tag, bytes } {
+                if tag == 6 && bytes.len() == 4 {
+                    let bits = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+                    return std.f32.from_bits(bits)
+                }
+            }
+        }
+    }
+    fail basalt.core.EngineError.Malformed { area: "gemma4", message: "missing floating geometry key $key" }
+}
+/// GGUF geometry, rejecting incomplete packs instead of inventing numerical constants.
 pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
     let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? basalt.artifact.metadata_string(file, "meta.arch") ?? ""
     if arch != "gemma4" && arch != "gemma-4" {
@@ -34,7 +48,8 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     let window = number(file, "attention.sliding_window")?
     let feed_forward = number(file, "feed_forward_length")?
     let context = number(file, "context_length")?
-    let vocab = basalt.artifact.metadata_i64(file, "gemma4.vocab_size") ?? basalt.artifact.metadata_i64(file, "tokenizer.ggml.tokens.count") ?? 0
+    let embedding = basalt.artifact.tensor(file, "token_embd.weight")?
+    let vocab = if embedding.dims.len() == 2 { embedding.dims[1].to_i64() } else { 0 }
     let experts = optional(file, "expert_count")
     let used = optional(file, "expert_used_count")
     let expert_width = optional(file, "expert_feed_forward_length")
@@ -47,14 +62,21 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     if req.max_context > context && context > 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds the model context" }
     }
+    let softcap = real(file, "final_logit_softcapping")?
+    let epsilon = real(file, "attention.layer_norm_rms_epsilon")?
+    let partial_rotary = real(file, "rope.partial_rotary_factor")?
+    let k_eq_v = optional(file, "attention.k_eq_v") != 0
+    if softcap <= 0.0 || epsilon <= 0.0 || partial_rotary < 0.0 || partial_rotary > 1.0 {
+        fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid norm, RoPE or softcap" }
+    }
     let geometry = Geometry { layers, width, vocab, feed_forward, heads, kv_window, kv_full,
         head_window, head_full, window, experts, experts_used: used, expert_width, context,
-        softcap: 30.0, epsilon: 0.000001, partial_rotary: 0.25, k_eq_v: true }
+        softcap, epsilon, partial_rotary, k_eq_v }
     Model { file: move file, geometry }
 }
 
 pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
-    if slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
+    if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "slot", message: "outside configured sessions" }
     }
     Session { slot, position: 0, cells: [] }

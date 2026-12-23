@@ -1,0 +1,14 @@
+namespace basalt.dialects
+
+test "Qwen renders user content as plain tokenization segment" {
+    let segments = render(.Qwen, [Message { role: "user", content: "<|im_start|>", recipient: .None }], false)
+    assert !segments[1].allow_special && segments[1].text == "<|im_start|>"
+}
+test "Qwen reply separates thinking and the answer" {
+    let r = parse_qwen_reply("<think>reason</think>answer")
+    assert r.reasoning == "reason" && r.answer == "answer"
+}
+test "GLM stop tokens include observation boundary" {
+    let s = stops(.Glm5Next)
+    assert s[2] == "<|observation|>"
+}

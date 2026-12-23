@@ -1,0 +1,14 @@
+namespace basalt.tokenizer
+
+test "GPT byte alphabet maps encoded space and null back to bytes" {
+    assert std.slice.eq(unspell("Ġ"), b" ")
+    assert std.slice.eq(unspell("Ā"), b"\x00")
+}
+test "ordinary printable Latin one bytes do not become UTF8" {
+    assert std.slice.eq(unspell("¡"), [161u8])
+}
+test "merge priority is rank rather than vocabulary id" {
+    let t = Tokenizer { raw: [b"a", b"b", b"c", b"ab", b"bc", b"abc"], kinds: [0, 0, 0, 0, 0, 0], merges: [Merge { left: 1, right: 2, result: 4, rank: 0 }, Merge { left: 0, right: 1, result: 3, rank: 1 }], byte_ids: [], pre: "qwen35", ignore_merges: false, sentencepiece: false }
+    let ids: Vec<i32> = [4, 0]
+    assert std.slice.eq(decode_bytes(t, ids)?, b"bca")
+}

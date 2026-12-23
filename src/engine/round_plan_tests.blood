@@ -1,0 +1,28 @@
+namespace basalt.engine
+
+test "draft windows grow by one after a short acceptance" {
+    assert drafts_ahead(1, 8) == 2
+    assert drafts_ahead(7, 8) == 7
+    assert drafts_ahead(5, 1) == 0
+}
+
+test "the prompt grid keeps absolute boundaries across resumed reads" {
+    assert next_grid_end(17, 70, 32) == 32
+    assert next_grid_end(32, 70, 32) == 64
+    assert next_grid_end(64, 70, 32) == 70
+}
+
+test "equal likelihood gives the first slot the extra row" {
+    let joint: Vec<Vec<f64>> = [[0.8, 0.2], [0.8, 0.2]]
+    let shares = batch_shares(joint, 3)
+    assert shares[0] == 2
+    assert shares[1] == 1
+}
+
+test "a capped round keeps at least one row per active slot" {
+    let joint: Vec<Vec<f64>> = [[0.9, 0.8, 0.7], [0.8, 0.7, 0.6]]
+    let shares = confident_shares(joint, 4, 3)
+    assert shares[0] + shares[1] == 3
+    assert shares[0] >= 1
+    assert shares[1] >= 1
+}

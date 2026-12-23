@@ -1,0 +1,10 @@
+namespace basalt.forms
+
+test "Qwen names its special image video and turn tokens" {
+    let n = qwen_token_names()
+    assert n.image == "<|image_pad|>" && n.video == "<|video_pad|>" && n.turn == "<|im_start|>"
+}
+test "Qwen tool call carries named parameters" {
+    let text = render_qwen_call("weather", [Parameter { name: "city", value: "Paris" }])
+    assert std.text.find(text, "<parameter=city>\nParis\n</parameter>")? > 0
+}

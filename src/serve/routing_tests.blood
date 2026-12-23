@@ -1,0 +1,17 @@
+namespace basalt.serve
+
+test "Anthropic messages route takes POST only" {
+    assert route("POST", "/v1/messages") is .Messages && route("GET", "/v1/messages") is .Missing
+}
+
+test "bearer and x-api-key authentication accept the configured secret" {
+    assert authorized("secret", "Bearer secret", "") && authorized("secret", "", "secret")
+}
+
+test "a wrong key is refused before a body is accepted" {
+    assert admission_status(true, authorized("secret", "Bearer wrong", ""), 8, 32) == 401
+}
+
+test "oversized request is refused before buffering" {
+    assert admission_status(true, true, 33, 32) == 413
+}

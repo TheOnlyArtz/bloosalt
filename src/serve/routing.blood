@@ -1,0 +1,62 @@
+/// Pure routing and admission policy for the HTTP transport in basalt.http.
+namespace basalt.serve
+
+@derive(Copy)
+pub enum Route {
+    Chat,
+    Completion,
+    Messages,
+    Responses,
+    Models,
+    Status,
+    Vram,
+    Lend,
+    Unload,
+    Reload,
+    Slots,
+    Pricing,
+    Totals,
+    Health,
+    Tokenize,
+    Detokenize,
+    Frontend,
+    Missing,
+}
+
+pub fn route(method: str, path: str) -> Route {
+    match (method, path) {
+        ("POST", "/v1/chat/completions") => .Chat,
+        ("POST", "/v1/completions") => .Completion,
+        ("POST", "/v1/messages") => .Messages,
+        ("POST", "/v1/responses") => .Responses,
+        ("GET", "/v1/models") => .Models,
+        ("GET", "/v1/status") => .Status,
+        ("GET", "/v1/vram") => .Vram,
+        ("POST", "/v1/lend") => .Lend,
+        ("POST", "/v1/unload") => .Unload,
+        ("POST", "/v1/reload") => .Reload,
+        ("GET", "/slots") => .Slots,
+        ("GET", "/api/pricing") => .Pricing,
+        ("GET", "/api/totals") => .Totals,
+        ("GET", "/health") | ("GET", "/healthz") => .Health,
+        ("POST", "/tokenize") => .Tokenize,
+        ("POST", "/detokenize") => .Detokenize,
+        ("GET", "/") => .Frontend,
+        _ => .Missing,
+    }
+}
+
+/// No credentials are necessary on a loopback-only listener without a configured key.
+pub fn authorized(key: str, authorization: str, x_api_key: str) -> bool {
+    if key.is_empty() { return true }
+    if x_api_key == key { return true }
+    authorization == "Bearer $key"
+}
+
+/// Header checks precede body buffering; never buffer a known oversize request.
+pub fn admission_status(host_allowed: bool, key_allowed: bool, bytes: u64, max_bytes: u64) -> u16 {
+    if !host_allowed { 403 }
+    else if !key_allowed { 401 }
+    else if bytes > max_bytes { 413 }
+    else { 200 }
+}

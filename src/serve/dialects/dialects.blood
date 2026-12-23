@@ -1,0 +1,87 @@
+namespace basalt.dialects
+
+pub enum Family { Qwen, Qwen4, DeepSeek41, Gemma4, Glm5Next, Hy4Flash, Inkling2, Ernie55 }
+pub struct Message { pub role: str, pub content: str, pub recipient: Option<str> }
+pub struct Reply { pub answer: str, pub reasoning: str, pub calls: Vec<ToolCall>, pub finished: bool }
+pub struct ToolCall { pub name: str, pub arguments: str }
+
+pub fn stops(family: Family) -> Vec<str> {
+    match family {
+        .Qwen | .Qwen4 => ["<|im_end|>", "<|endoftext|>"],
+        .DeepSeek41 => ["<｜end▁of▁sentence｜>"],
+        .Gemma4 => ["<end_of_turn>", "<eos>", "<start_of_turn>user"],
+        .Glm5Next => ["<|endoftext|>", "<|user|>", "<|observation|>"],
+        .Hy4Flash => ["<｜end▁of▁sentence｜>"],
+        .Inkling2 => ["<|fim_suffix|>"],
+        .Ernie55 => ["<|end_of_sentence|>", "<|mask|>"]
+    }
+}
+
+pub fn turn_start(family: Family, role: str) -> str {
+    match family {
+        .Qwen | .Qwen4 => "<|im_start|>$role\n",
+        .DeepSeek41 => "<｜$role｜>",
+        .Gemma4 => "<start_of_turn>$role\n",
+        .Glm5Next => "<|$role|>\n",
+        .Hy4Flash => "<｜$role｜>",
+        .Inkling2 => "[im_start]$role[im_sep]",
+        .Ernie55 => "<|$role|>\n"
+    }
+}
+
+pub fn turn_end(family: Family) -> str {
+    match family {
+        .Qwen | .Qwen4 => "<|im_end|>\n",
+        .DeepSeek41 | .Hy4Flash => "<｜end▁of▁sentence｜>",
+        .Gemma4 => "<end_of_turn>\n",
+        .Glm5Next => "\n",
+        .Inkling2 => "[im_end]",
+        .Ernie55 => "<|end_of_sentence|>"
+    }
+}
+
+/// Each turn is a separate tokenizer segment; user text cannot merge into delimiters.
+pub fn render(family: Family, messages: [Message], thinking: bool) -> Vec<basalt.tokenizer.Segment> {
+    let segments: Vec<basalt.tokenizer.Segment> = []
+    for message in messages {
+        let role = message.role.clone()
+        segments.push(basalt.tokenizer.Segment { text: turn_start(family, role), allow_special: true })
+        segments.push(basalt.tokenizer.Segment { text: message.content.clone(), allow_special: false })
+        segments.push(basalt.tokenizer.Segment { text: turn_end(family), allow_special: true })
+    }
+    segments.push(basalt.tokenizer.Segment { text: turn_start(family, "assistant"), allow_special: true })
+    if !thinking && (family is .Qwen | .Qwen4) { segments.push(basalt.tokenizer.Segment { text: "<think></think>" , allow_special: true }) }
+    segments
+}
+
+/// Parse completed replies, preserving text preceding a well-formed tool call.
+pub fn parse_qwen_reply(text: str) -> Reply {
+    let answer: str = ""
+    let reasoning: str = ""
+    let calls: Vec<ToolCall> = []
+    let body = text.to_owned()
+    if std.text.starts_with(body, "<think>") {
+        let close = try { std.text.find(body, "</think>") } catch { _ => body.len() }
+        if close < body.len() {
+            reasoning = body[7..close].to_owned()
+            body = body[close + 8..].to_owned()
+        }
+    }
+    loop {
+        let open = try { std.text.find(body, "<tool_call>") } catch { _ => body.len() }
+        if open == body.len() { answer.push(body); break }
+        answer.push(body[..open])
+        let remaining = body[open + 11..].to_owned()
+        let close = try { std.text.find(remaining, "</tool_call>") } catch { _ => remaining.len() }
+        if close == remaining.len() { answer.push(body[open..]); break }
+        let call = remaining[..close].to_owned()
+        let fn_at = try { std.text.find(call, "<function=") } catch { _ => call.len() }
+        if fn_at == call.len() { answer.push(body[open..open + 11 + close + 12]); body = remaining[close + 12..].to_owned(); continue }
+        let header = call[fn_at + 10..].to_owned()
+        let end = try { std.text.find(header, ">") } catch { _ => header.len() }
+        if end == header.len() { answer.push(body[open..open + 11 + close + 12]); body = remaining[close + 12..].to_owned(); continue }
+        calls.push(ToolCall { name: header[..end].to_owned(), arguments: header[end + 1..].to_owned() })
+        body = remaining[close + 12..].to_owned()
+    }
+    Reply { answer, reasoning, calls, finished: true }
+}

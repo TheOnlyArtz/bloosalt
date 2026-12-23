@@ -8,8 +8,9 @@ pub fn softcap(logit: f32, cap: f32) -> f32 {
 /// Unscaled, per-head attention: no 1/sqrt(head_dim) factor is applied.
 pub fn attention(q: [f32], keys: [f32], values: [f32], dim: u64) -> Vec<f32> {
     let out: Vec<f32> = [0.0 for _ in 0..dim]
+    if dim == 0 { return out }
     let count = keys.len() / dim
-    if dim == 0 || count == 0 { return out }
+    if count == 0 { return out }
     let scores: Vec<f32> = []
     let peak = -std.f32.INFINITY
     for t in 0..count {
@@ -36,7 +37,7 @@ pub fn route(logits: [f32], k: u64) -> (Vec<u64>, Vec<f32>) {
     let weights: Vec<f32> = []
     let n = if k < logits.len() { k } else { logits.len() }
     for _ in 0..n {
-        let best = .None
+        let best: Option<u64> = .None
         for j in 0..logits.len() {
             let used = false
             for selected in ids { if selected == j { used = true } }

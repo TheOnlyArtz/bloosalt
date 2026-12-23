@@ -1,0 +1,29 @@
+namespace basalt.forms
+
+pub struct ToolForm {
+    pub call_open: str,
+    pub call_close: str,
+    pub function_open: str,
+    pub function_middle: str,
+    pub function_close: str,
+    pub parameter_open: str,
+    pub parameter_middle: str,
+    pub parameter_close: str
+}
+pub struct TokenNames { pub end: Vec<str>, pub turn: str, pub image: str, pub video: str }
+
+pub fn qwen_tool_form() -> ToolForm {
+    ToolForm { call_open: "<tool_call>\n", call_close: "\n</tool_call>", function_open: "<function=", function_middle: ">\n", function_close: "</function>", parameter_open: "<parameter=", parameter_middle: ">\n", parameter_close: "\n</parameter>\n" }
+}
+pub fn qwen_token_names() -> TokenNames {
+    TokenNames { end: ["<|endoftext|>", "<|im_end|>"], turn: "<|im_start|>", image: "<|image_pad|>", video: "<|video_pad|>" }
+}
+pub fn render_qwen_call(name: str, arguments: [Parameter]) -> str {
+    let out: str = "<tool_call>\n<function=$name>\n"
+    for p in arguments { out.push("<parameter=${p.name}>\n${p.value}\n</parameter>\n") }
+    out.push("</function>\n</tool_call>")
+    out
+}
+pub struct Parameter { pub name: str, pub value: str }
+
+pub fn render_glm_call(name: str, json: str) -> str { "<|assistant to=$name|>\n$json" }

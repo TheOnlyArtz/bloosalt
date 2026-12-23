@@ -1,0 +1,24 @@
+namespace basalt.vision
+
+test "three rotary axes expand image cells and resume text after longest side" {
+    let ids: Vec<i64> = [10, 99, 99, 99, 99, 11]
+    let pads: Vec<i64> = [99]
+    let grids: Vec<basalt.vision.MediaGrid> = [basalt.vision.MediaGrid { rows: 4, nx: 2, ny: 2 }]
+    let result = basalt.vision.mrope_positions(ids, pads, grids, 7)
+    assert result is .Some(_)
+    if result is .Some(grid) {
+        assert grid.runs[0] == 1
+        assert grid.positions[3] == 1
+        assert grid.positions[6 + 2] == 2
+        assert grid.positions[9 + 1] == 2
+        assert grid.positions[15] == 3
+        assert grid.positions[18] == 4
+    }
+}
+
+test "an image at end of prompt is rejected" {
+    let ids: Vec<i64> = [10, 99]
+    let pads: Vec<i64> = [99]
+    let grids: Vec<basalt.vision.MediaGrid> = [basalt.vision.MediaGrid { rows: 1, nx: 1, ny: 1 }]
+    assert basalt.vision.mrope_positions(ids, pads, grids, 2) is .None
+}

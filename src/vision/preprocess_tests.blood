@@ -1,0 +1,35 @@
+namespace basalt.vision
+
+test "P6 pixel bytes are read in RGB order" {
+    let data: Vec<u8> = [80, 54, 10, 50, 32, 49, 10, 50, 53, 53, 10, 255, 0, 0, 0, 255, 0]
+    let result = basalt.vision.decode_ppm(data, 64)
+    assert result is .Some(_)
+    if result is .Some(img) {
+        assert img.w == 2
+        assert img.h == 1
+        assert img.rgb[0] == 255
+        assert img.rgb[4] == 255
+    }
+}
+
+test "PPM dimensions are checked before allocation" {
+    let data: Vec<u8> = [80, 54, 10, 57, 57, 32, 57, 57, 10, 50, 53, 53, 10]
+    assert basalt.vision.decode_ppm(data, 64) is .None
+}
+
+test "the nearest merged canvas for a 640 by 480 frame is unchanged" {
+    let g = basalt.vision.Geometry.default()
+    let s = basalt.vision.fit_size(640, 480, g)
+    assert s.w == 640
+    assert s.h == 480
+}
+
+test "merge group patches preserve channel and pixel order" {
+    let g = basalt.vision.Geometry { patch: 1, merge: 2, min_tokens: 1, max_tokens: 4 }
+    let pixels: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 11.0, 12.0, 13.0, 14.0, 21.0, 22.0, 23.0, 24.0]
+    let rows = basalt.vision.patchify(pixels, basalt.vision.Size { w: 2, h: 2 }, g)
+    assert rows.len() == 12
+    assert rows[0] == 1.0
+    assert rows[1] == 11.0
+    assert rows[3] == 2.0
+}

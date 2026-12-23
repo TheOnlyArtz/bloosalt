@@ -1,0 +1,91 @@
+/// Version-two serving configuration and request parameter validation.
+namespace basalt.serve
+
+pub struct ServeError { pub message: str }
+
+pub struct ModelEntry {
+    pub path: str,
+    pub alias: str,
+}
+
+pub struct ServerConfig {
+    pub host: str,
+    pub port: u16,
+    pub api_key: str,
+    pub max_payload_bytes: u64,
+    pub models: Vec<ModelEntry>,
+}
+
+pub fn ServerConfig.defaults() -> ServerConfig {
+    ServerConfig { host: "127.0.0.1", port: 8095, api_key: "", max_payload_bytes: 16 * 1024 * 1024, models: [] }
+}
+
+priv fn field_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) { .Some(v) => v.as_u64(), .None => .None }
+}
+
+pub fn parse_config(text: str) -> ServerConfig fails { ServeError } {
+    let root = try std.json.Value.parse(text) catch { _ => fail ServeError { message: "config: invalid JSON" } }
+    if !root.is_object() { fail ServeError { message: "config: expected an object" } }
+    let version = field_u64(root, "version") ?? 1
+    if version != 1 && version != 2 { fail ServeError { message: "config: unsupported version $version" } }
+    let cfg = ServerConfig.defaults()
+    let server = match root.get_view("server") { .Some(v) => v.clone(), .None => std.json.Value.parse("{}") ?? .Null }
+    if !server.is_object() { fail ServeError { message: "config.server: expected an object" } }
+    if field_str(server, "host") is .Some(host) { cfg.host = host }
+    if field_u64(server, "port") is .Some(port) {
+        if port == 0 || port > 65535 { fail ServeError { message: "server.port: expected a TCP port from 1 to 65535" } }
+        cfg.port = port.to_u16()
+    }
+    if field_str(server, "api-key") is .Some(key) { cfg.api_key = key }
+    if field_u64(server, "max-payload-bytes") is .Some(limit) {
+        if limit == 0 { fail ServeError { message: "server.max-payload-bytes must be positive" } }
+        cfg.max_payload_bytes = limit
+    }
+    if root.get_view("models") is .Some(models) {
+        if !models.is_array() { fail ServeError { message: "config.models: expected an array" } }
+        for i in 0..models.len() {
+            let row = match models.at_view(i) { .Some(v) => v, .None => fail ServeError { message: "config.models: invalid index" } }
+            if !row.is_object() { fail ServeError { message: "config.models[$i]: expected an object" } }
+            let path = field_str(row, "model") ?? fail ServeError { message: "config.models[$i].model: expected a path" }
+            if path.is_empty() { fail ServeError { message: "config.models[$i].model: empty path" } }
+            let alias = field_str(row, "alias") ?? path.clone()
+            if alias.is_empty() { fail ServeError { message: "config.models[$i].alias: empty alias" } }
+            for j in 0..cfg.models.len() {
+                if cfg.models[j].alias == alias { fail ServeError { message: "config.models[$i]: duplicate alias $alias" } }
+            }
+            cfg.models.push(ModelEntry { path, alias })
+        }
+    }
+    cfg
+}
+
+/// No silent shortening to one choice or ambiguous stream usage requests.
+pub fn validate_openai(req: std.json.Value) -> bool fails { ServeError } {
+    if !req.is_object() { fail ServeError { message: "request: expected a JSON object" } }
+    if req.get_view("n") is .Some(n) {
+        if n.as_u64() != .Some(1) { fail ServeError { message: "n: only 1 choice per request" } }
+    }
+    let streaming = match req.get_view("stream") {
+        .Some(v) => v.as_bool() ?? fail ServeError { message: "stream: expected a boolean" },
+        .None => false,
+    }
+    if req.get_view("return_progress") is .Some(progress) {
+        if !progress.is_bool() { fail ServeError { message: "return_progress: expected a boolean" } }
+    }
+    let include_usage = match req.get_view("stream_options") {
+        .None => false,
+        .Some(options) => {
+            if !options.is_object() { fail ServeError { message: "stream_options: expected an object" } }
+            match options.get_view("include_usage") {
+                .None => false,
+                .Some(v) => v.as_bool() ?? fail ServeError { message: "stream_options.include_usage: expected a boolean" },
+            }
+        },
+    }
+    include_usage && streaming
+}

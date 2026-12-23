@@ -1,0 +1,134 @@
+/// Pure wire-format builders shared by transport and scheduler adapters.
+namespace basalt.serve
+
+@derive(Copy)
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+pub fn Usage.total(u: Usage) -> u64 { u.prompt_tokens + u.completion_tokens }
+
+pub fn finish_reason(reason: str, complete_tools: bool) -> str {
+    if reason == "length" { "length" }
+    else if reason == "stop" && complete_tools { "tool_calls" }
+    else { "stop" }
+}
+
+pub fn stop_reason(reason: str, stop_sequence: bool, complete_tools: bool) -> str {
+    if stop_sequence { "stop_sequence" }
+    else if reason == "length" { "max_tokens" }
+    else if reason == "stop" && complete_tools { "tool_use" }
+    else { "end_turn" }
+}
+
+/// The OpenAI-compatible error object; a JSON writer escapes untrusted messages.
+pub fn error_json(message: str, kind: str, param: Option<str>, code: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("message", message)
+    w.field_str("type", kind)
+    w.key("param")
+    match param { .Some(p) => w.str(p), .None => w.null() }
+    w.key("code")
+    match code { .Some(c) => w.str(c), .None => w.null() }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn usage_json(u: Usage) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("prompt_tokens", u.prompt_tokens)
+    w.field_u64("completion_tokens", u.completion_tokens)
+    w.field_u64("total_tokens", u.total())
+    w.key("prompt_tokens_details")
+    w.begin_object()
+    w.field_u64("cached_tokens", std.num.min(u.cached_tokens, u.prompt_tokens))
+    w.end_object()
+    w.key("completion_tokens_details")
+    w.begin_object()
+    w.field_u64("reasoning_tokens", std.num.min(u.reasoning_tokens, u.completion_tokens))
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// One chat chunk, including Basalt's usage on the finish chunk unless include_usage.
+pub fn chat_chunk(id: str, model: str, created: u64, delta: std.json.Value, finish: Option<str>, usage: Option<Usage>, include_usage: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", created)
+    w.field_str("model", model)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.field("delta", delta)
+    w.key("finish_reason")
+    match finish { .Some(f) => w.str(f), .None => w.null() }
+    w.end_object()
+    w.end_array()
+    match usage {
+        .Some(u) => {
+            w.key("usage")
+            if include_usage { w.null() } else { w.value(u_json(u)) }
+        },
+        .None => (),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn u_json(u: Usage) -> std.json.Value {
+    std.json.Value.parse(usage_json(u)) ?? .Null
+}
+
+pub fn usage_chunk(id: str, model: str, created: u64, usage: Usage) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", created)
+    w.field_str("model", model)
+    w.key("choices")
+    w.begin_array()
+    w.end_array()
+    w.field("usage", u_json(usage))
+    w.end_object()
+    w.finish()
+}
+
+/// Each SSE frame contains exactly one JSON line, and never interpolates unescaped input.
+pub fn sse_data(json: str) -> str { "data: $json\n\n" }
+pub fn sse_done() -> str { "data: [DONE]\n\n" }
+pub fn anthropic_event(name: str, payload: std.json.Value) -> str {
+    "event: $name\ndata: ${payload.encode()}\n\n"
+}
+
+pub fn anthropic_message(id: str, model: str, content: std.json.Value, reason: str, u: Usage) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "message")
+    w.field_str("role", "assistant")
+    w.field_str("model", model)
+    w.field("content", content)
+    w.field_str("stop_reason", reason)
+    w.field_null("stop_sequence")
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("input_tokens", u.prompt_tokens - std.num.min(u.cached_tokens, u.prompt_tokens))
+    w.field_u64("cache_read_input_tokens", std.num.min(u.cached_tokens, u.prompt_tokens))
+    w.field_u64("output_tokens", u.completion_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

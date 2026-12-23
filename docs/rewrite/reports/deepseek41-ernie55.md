@@ -1,0 +1,15 @@
+# DeepSeek-V4.1 / ERNIE-5.5 rewrite integration report
+
+## Implemented here
+
+- DeepSeek: pack-geometry gate, per-slot ownership, source-layer/index-mode mapping, cache-row/workspace arithmetic with overflow checks, stable deterministic top-K, real softmax-weighted sparse attention, and tiny attention tests.
+- ERNIE: pack-geometry gate, single-slot and text-only validation, exact FP8/FP16 hybrid cache row arithmetic, split-feature sigmoid router with resident prior/tie breaks/normalization/per-expert scale, SiTU-GLU, four-stream coefficient generation including stable row softmax and Sinkhorn iterations, and small fixtures.
+
+## Blocking seams (integrator / artifact agent)
+
+1. `src/artifact/pack.blood` currently exports only `general.architecture` from `meta.gguf_kv`, and **does not export the per-architecture numeric GGUF keys at all**; DeepSeek packs additionally store full geometry in `meta.geometry`. Both family `load` routines explicitly require these keys, hence real packs will fail before loading. Please expose validated `meta.geometry` / `meta.gguf_kv` scalar values and array values (`attention.compress_ratios`, per-layer clamp, Engram hash parameters, HCA/DSA layer masks) through ModelFile. DeepSeek's `meta.tensors` permits non-`gguf` sections (`engram`, `dspark/gguf`, vision), while current pack parser constrains every tensor to `gguf`; the artifacts cannot yet represent these models' weight sets. ERNIE's routed MXFP4 blobs are in `experts` plus `experts.layout` rather than gguf tensor entries, and DSpark is its own section. Preserve the section-offset and expert order.
+2. `basalt.model.RunningState` currently exposes opaque backend BufferId regions, not the serialized model-specific mHC/compressor state required for portable checkpoint restore. Coordinate a typed host-state serialization seam before implementing checkpoint correctness.
+3. Mandatory family session API is **not implemented** beyond `load`/`make_session`: real forward, compressed-cache writes, expert tier, drafter, prompt skipping, batching, persistence, peer and split, vision remain absent. Dispatch must **not** advertise these families as runnable until that work exists; no success placeholders were added. This is a partial contribution, not a complete DeepSeek/ERNIE inference engine.
+4. Neither Blood compiler nor models/packs are available in this environment. Tests were not executed; numerical parity, ownership checking, and syntax still need a Blood toolchain and reference fixtures. `ModelFile` currently retains full model bytes in `Vec<Vec<u8>>`, impractical for 155–428 GB packs; mmap/streaming ownership is necessary for model-sized inference.
+
+References checked: Basalt `src/models/{deepseek41,ernie55}/{meta.hpp,pack.cpp,pack.hpp,model.cpp,model.hpp,session.cpp,context_policy.hpp}`; DeepSeek `ops_kernels.cpp`, Engram hash, ERNIE `kernels/ops.cu`, `include/basalt/models/ernie55/cache_layout.hpp`; model, pack, and precision documentation. Architecture-specific GPU kernels, pack tensor maps, and long-session handlers still require full translation.

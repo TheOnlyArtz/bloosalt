@@ -1,0 +1,22 @@
+namespace basalt.serve
+
+test "a version two config loads model aliases and listen settings" {
+    let c = parse_config(r#"{"version":2,"server":{"host":"localhost","port":8111},"models":[{"model":"model.gguf","alias":"tiny"}]}"#)?
+    assert c.port == 8111 && c.models[0].alias == "tiny"
+}
+
+test "an unsupported config version is rejected" {
+    let result = try parse_config(r#"{"version":3}"#)
+    assert result is .Err(ServeError { .. })
+}
+
+test "OpenAI rejects multiple choices" {
+    let request = std.json.Value.parse(r#"{"n":2}"#)?
+    let result = try validate_openai(request)
+    assert result is .Err(ServeError { .. })
+}
+
+test "usage-only chunk is selected for a streaming request" {
+    let request = std.json.Value.parse(r#"{"stream":true,"stream_options":{"include_usage":true}}"#)?
+    assert validate_openai(request)?
+}

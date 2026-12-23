@@ -1,0 +1,152 @@
+namespace basalt.program.cli
+
+pub struct Options {
+    pub command: str, pub model: str, pub tokens: Vec<i32>, pub max_new: i64,
+    pub max_context: i64, pub greedy: bool, pub seed: u64,
+    pub top_k: i32, pub top_p: f64, pub temperature: f64,
+    pub stop_eos: bool, pub eos_ids: Vec<i32>, pub gpu_plan: bool,
+    pub gpu: str, pub gpu_mode: str, pub kv: str, pub max_running: i32
+}
+pub fn defaults() -> Options {
+    Options { command: "generate", model: "", tokens: [], max_new: 16, max_context: 8192,
+        greedy: true, seed: 0, top_k: 20, top_p: 0.95, temperature: 1.0,
+        stop_eos: false, eos_ids: [], gpu_plan: false, gpu: "", gpu_mode: "", kv: "", max_running: 0 }
+}
+priv fn number(flag: str, raw: str) -> i64 fails { basalt.core.EngineError } {
+    try { std.num.parse_i64(raw) } catch {
+        _ => fail basalt.core.EngineError.InvalidConfig { field: flag.to_owned(), message: "expected integer" }
+    }
+}
+priv fn fraction(flag: str, raw: str, zero: bool) -> f64 fails { basalt.core.EngineError } {
+    let n = try { std.num.parse_f64(raw) } catch {
+        _ => fail basalt.core.EngineError.InvalidConfig { field: flag.to_owned(), message: "expected finite number" }
+    }
+    if !n.is_finite() || n > 1.0 || (if zero { n < 0.0 } else { n <= 0.0 }) {
+        fail basalt.core.EngineError.InvalidConfig { field: flag.to_owned(), message: "number out of range" }
+    }
+    n
+}
+/// Argument values are consumed atomically: unknown flags and missing values are usage errors.
+pub fn parse_args(args: [str]) -> Options fails { basalt.core.EngineError } {
+    let o = defaults()
+    let i: u64 = 1
+    if i < args.len && !args[i].starts_with("-") {
+        o.command = args[i].clone()
+        i += 1
+    }
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--gpu-plan" {
+            o.gpu_plan = true
+            i += 1
+            continue
+        }
+        if flag == "--stop-eos" {
+            o.stop_eos = true
+            i += 1
+            continue
+        }
+        if flag == "--greedy" {
+            o.greedy = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "needs a value" } }
+        let raw = args[i + 1]
+        match flag {
+            "--model" => o.model = raw.clone(),
+            "--tokens" => {
+                if o.tokens.len() > 0 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "supply one token input only" } }
+                o.tokens = parse_token_list(raw)?
+            },
+            "--eos-ids" => {
+                o.eos_ids = parse_token_list(raw)?
+                o.stop_eos = true
+            },
+            "--max-new" => o.max_new = number(flag, raw)?,
+            "--max-context" => o.max_context = number(flag, raw)?,
+            "--max-running" => {
+                let n = number(flag, raw)?
+                if n < 0 || n > 2147483647 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "count out of range" } }
+                o.max_running = n.to_i32()
+            },
+            "--top-k" => {
+                let n = number(flag, raw)?
+                if n < 0 || n > 2147483647 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "count out of range" } }
+                o.top_k = n.to_i32()
+            },
+            "--seed" => {
+                o.seed = try { std.num.parse_u64(raw) } catch {
+                    _ => fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "needs an unsigned 64-bit integer" }
+                }
+                o.greedy = false
+            },
+            "--top-p" => o.top_p = fraction(flag, raw, false)?,
+            "--temperature" => {
+                let n = try { std.num.parse_f64(raw) } catch {
+                    _ => fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "needs a finite number >= 0" }
+                }
+                if !n.is_finite() || n < 0.0 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "needs a finite number >= 0" } }
+                o.temperature = n
+            },
+            "--gpu" => o.gpu = raw.clone(),
+            "--gpu-mode" => o.gpu_mode = raw.clone(),
+            "--kv" => o.kv = raw.clone(),
+            _ => fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "unknown argument" }
+        }
+        i += 2
+    }
+    if o.max_new < 0 || o.max_context <= 0 || o.top_k < 0 || o.max_running < 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "numeric", message: "negative count or nonpositive context" }
+    }
+    o
+}
+
+priv fn emit(s: str) -> u8 needs { std.sys.Stdio } {
+    match (try { std.sys.Stdio.write_out(s) }) {
+        .Ok(_) => 0,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("basalt: cannot write output")
+            1
+        }
+    }
+}
+
+pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() <= 1 || args[1] == "--help" || args[1] == "-h" {
+        return emit("basalt generate --model FILE.basalt --tokens LIST [--max-new N]\nbasalt serve --config FILE\nbasalt bench|probe|quality --model FILE.basalt\n")
+    }
+    if args[1] == "--version" { return emit("basalt Blood rewrite\n") }
+    let options = try { parse_args(args.view_of()) } catch {
+        basalt.core.EngineError.InvalidConfig { field, message } => {
+            std.sys.Stdio.eprintln("basalt: $field: $message")
+            return 2
+        }
+        _ => {
+            std.sys.Stdio.eprintln("basalt: invalid arguments")
+            return 2
+        }
+    }
+    if options.model.len() == 0 {
+        std.sys.Stdio.eprintln("basalt ${options.command}: --model FILE.basalt is required")
+        return 2
+    }
+    let file = try { basalt.artifact.open([options.model.clone()]) } catch {
+        _ => {
+            std.sys.Stdio.eprintln("basalt: cannot load model ${options.model}")
+            return 1
+        }
+    }
+    let id = identify_file(file)
+    if !id.known {
+        std.sys.Stdio.eprintln("basalt: model geometry or architecture is not registered")
+        return 2
+    }
+    std.sys.Stdio.eprintln("basalt: loaded ${id.model}")
+    if options.command == "generate" && options.tokens.len() == 0 {
+        std.sys.Stdio.eprintln("basalt generate: --tokens LIST is required")
+        return 2
+    }
+    std.sys.Stdio.eprintln("basalt: generation requires the scheduler's token-drain interface")
+    1
+}

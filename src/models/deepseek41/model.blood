@@ -50,6 +50,7 @@ pub fn load(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Mo
 }
 
 pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
-    if slot >= req.sessions.to_u64() || m.layers <= 0 { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" } }
+    if req.sessions <= 0 || m.layers <= 0 { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "no session slots configured" } }
+    if slot >= req.sessions.to_u64() { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" } }
     Session { slot, position: 0, history: [], compressed_keys: [], compressed_values: [] }
 }

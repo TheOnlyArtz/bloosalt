@@ -67,11 +67,16 @@ pub fn confident_shares(joint: Vec<Vec<f64>>, slots: i32, cap: i32) -> Vec<i32> 
         for i in 0..n {
             if rows[i] > 3 {
                 let p = joint[i][(rows[i] - 2).to_u64()]
-                if p <= score { score = p; worst = .Some(i) }
+                if p <= score {
+                    score = p
+                    worst = .Some(i)
+                }
             }
         }
-        if worst is .Some(i) { rows[i] -= 1
-            total -= 1 } else { break }
+        if worst is .Some(i) {
+            rows[i] -= 1
+            total -= 1
+        } else { break }
     }
     while total > cap {
         let most: u64 = 0

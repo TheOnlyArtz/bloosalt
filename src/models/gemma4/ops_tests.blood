@@ -1,0 +1,24 @@
+namespace basalt.models.gemma4
+
+test "Gemma attention does not scale a head's dot products" {
+    let q: Vec<f32> = [1.0, 1.0]
+    let keys: Vec<f32> = [2.0, 2.0, 0.0, 0.0]
+    let values: Vec<f32> = [4.0, 0.0, 0.0, 2.0]
+    let out = attention(q, keys, values, 2)
+    assert out[0] > 3.9
+}
+test "Gemma top experts are renormalised after selection" {
+    let logits: Vec<f32> = [1.0, 4.0, 3.0, 2.0]
+    let (ids, weights) = route(logits, 2)
+    assert ids[0] == 1 && ids[1] == 2
+    assert weights[0] + weights[1] > 0.999 && weights[0] + weights[1] < 1.001
+}
+test "a zero angle leaves the full attention rotary head unchanged" {
+    let head: Vec<f32> = [3.0, -2.0, 7.0, 4.0]
+    let rotated = rotate(mut head, 0, 10000.0, 1)
+    assert rotated == [3.0, -2.0, 7.0, 4.0]
+}
+test "softcap bounds the final tied-embedding logit" {
+    assert softcap(500.0, 30.0) <= 30.0
+    assert softcap(-500.0, 30.0) >= -30.0
+}
