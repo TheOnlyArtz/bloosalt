@@ -18,13 +18,12 @@ pub enum Command {
 }
 /// GPU implementations bind these operations to CUDA/other FFI; CPU implementations execute real kernels in Blood.
 /// Failure never permits an out-of-range access or changes the identity of an allocated buffer.
-pub service Backend {
+pub service Backend default Backend.Cpu {
     fn allocate(bytes: u64, kind: MemoryKind, device: i32) -> Buffer fails { basalt.core.EngineError };
     fn release(buffer: BufferId) fails { basalt.core.EngineError };
     fn submit(stream: StreamId, command: Command) -> Vec<u8> fails { basalt.core.EngineError };
     fn synchronize(stream: StreamId) fails { basalt.core.EngineError };
     fn available(kind: KernelKind) -> bool;
 }
-/// Capability of the Backend service, not of standalone pure helpers.
-/// No Backend provider is installed yet; never advertise a launchable kernel.
-pub fn cpu_capable(kind: KernelKind) -> bool { false }
+/// Default service is Backend.Cpu; callers may override it with a GPU layer.
+pub fn cpu_capable(_kind: KernelKind) -> bool { true }

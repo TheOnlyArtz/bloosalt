@@ -1,0 +1,12 @@
+namespace basalt.dense
+
+test "causal CPU layer runs attention, residual and gated FFN" {
+    let weights = LayerWeights {
+        q: [1.0], k: [1.0], v: [2.0], o: [1.0],
+        gate: [0.0], up: [1.0], down: [1.0],
+        attention_norm: [1.0], ffn_norm: [1.0]
+    }
+    let (out, state) = transformer_step(weights, empty_layer_state(), [1.0], 1, 1, 1, 1, 0, 0.000001)?
+    assert out.len() == 1 && out[0] > 2.99 && out[0] < 3.01
+    assert state.keys.len() == 1 && state.values.len() == 1
+}

@@ -1,0 +1,168 @@
+namespace basalt.kernels
+
+/// In-memory CPU device. IDs never alias after release; allocations are capped.
+pub struct CpuBackend { pub slots: Vec<Vec<u8>>, pub live: Vec<bool>, pub used: u64, pub limit: u64 }
+pub fn cpu_backend(limit: u64) -> CpuBackend { CpuBackend { slots: [], live: [], used: 0, limit } }
+
+priv fn slot(b: CpuBackend, id: BufferId) -> u64 fails { basalt.core.EngineError } {
+    if id.value == 0 || id.value > b.slots.len() || !b.live[id.value - 1] {
+        fail basalt.core.EngineError.Device { message: "invalid or released CPU buffer" }
+    }
+    id.value - 1
+}
+priv fn check_range(length: u64, offset: u64, count: u64) fails { basalt.core.EngineError } {
+    if offset > length || count > length - offset { fail basalt.core.EngineError.Device { message: "CPU buffer range exceeds allocation" } }
+}
+pub fn cpu_allocate(mut b: CpuBackend, bytes: u64, kind: MemoryKind, device: i32) -> Buffer fails { basalt.core.EngineError } {
+    if device != 0 || kind is .Device { fail basalt.core.EngineError.Device { message: "CPU backend has no device memory" } }
+    if bytes > b.limit - b.used || bytes > 1073741824 { fail basalt.core.EngineError.Refused { message: "CPU buffer budget exceeded" } }
+    let id = b.slots.len() + 1
+    b.slots.push(Vec.filled<u8>(bytes, 0))
+    b.live.push(true)
+    b.used += bytes
+    Buffer { id: BufferId { value: id }, bytes, kind, device }
+}
+pub fn cpu_release(mut b: CpuBackend, id: BufferId) fails { basalt.core.EngineError } {
+    let i = slot(b, id)?
+    b.used -= b.slots[i].len()
+    b.slots[i] = []
+    b.live[i] = false
+}
+priv fn read_floats(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "CPU kernel", message: "unaligned float buffer" } }
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let j = 4 * i
+        out.push(std.f32.from_bits(bytes[j].to_u32() | (bytes[j + 1].to_u32() << 8) | (bytes[j + 2].to_u32() << 16) | (bytes[j + 3].to_u32() << 24)))
+    }
+    out
+}
+priv fn write_floats(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        let bits = v.to_bits()
+        for shift in 0..4 { out.push(((bits >> (8 * shift)).to_u8())) }
+    }
+    out
+}
+priv fn input(b: CpuBackend, ids: [BufferId], n: u64) -> Vec<u8> fails { basalt.core.EngineError } {
+    if n >= ids.len() { fail basalt.core.EngineError.InvalidConfig { field: "CPU launch", message: "missing input" } }
+    b.slots[slot(b, ids[n])?].clone()
+}
+priv fn launch(mut b: CpuBackend, kernel: Kernel, inputs: [BufferId], outputs: [BufferId]) fails { basalt.core.EngineError } {
+    if outputs.len() != 1 { fail basalt.core.EngineError.InvalidConfig { field: "CPU launch", message: "expected one output" } }
+    let src = if kernel.kind is .QuantMatmul { [] } else { read_floats(input(b, inputs, 0)?)? }
+    let result: Vec<f32> = match kernel.kind {
+        .Matmul => {
+            if kernel.grid.len() < 3 { fail basalt.core.EngineError.InvalidConfig { field: "matmul", message: "grid must contain rows, inner, cols" } }
+            let rhs = read_floats(input(b, inputs, 1)?)?
+            matmul(src, rhs, kernel.grid[0], kernel.grid[1], kernel.grid[2])?
+        },
+        .QuantMatmul => {
+            if kernel.grid.len() < 4 { fail basalt.core.EngineError.InvalidConfig { field: "quant matmul", message: "grid requires rows, inner, cols and dtype id" } }
+            let dtype = basalt.core.DType.from_id(kernel.grid[3].to_i32()) ?? fail basalt.core.EngineError.Unsupported { feature: "quant dtype id" }
+            let lhs = dequantize(dtype, input(b, inputs, 0)?)?
+            let rhs = read_floats(input(b, inputs, 1)?)?
+            matmul(lhs, rhs, kernel.grid[0], kernel.grid[1], kernel.grid[2])?
+        },
+        .Rope => {
+            if kernel.grid.len() < 1 || kernel.scalar.len() < 2 { fail basalt.core.EngineError.InvalidConfig { field: "rope", message: "position, theta, scale required" } }
+            rope(src, kernel.grid[0], kernel.scalar[0], kernel.scalar[1])?
+        },
+        .Attention => {
+            if kernel.grid.len() < 6 { fail basalt.core.EngineError.InvalidConfig { field: "attention", message: "seven geometry fields required" } }
+            let keys = read_floats(input(b, inputs, 1)?)?
+            let vals = read_floats(input(b, inputs, 2)?)?
+            attention(src, keys, vals, kernel.grid[0], kernel.grid[1], kernel.grid[2], kernel.grid[3], kernel.grid[4], kernel.grid[5])?
+        },
+        .Softmax => softmax(src)?,
+        .RmsNorm => {
+            if kernel.scalar.len() < 1 { fail basalt.core.EngineError.InvalidConfig { field: "rmsnorm", message: "epsilon missing" } }
+            rms_norm(src, read_floats(input(b, inputs, 1)?)?, kernel.scalar[0])?
+        },
+        .Silu => { let out: Vec<f32> = []; for x in src { out.push(silu(x)) }; out },
+        .Gelu => { let out: Vec<f32> = []; for x in src { out.push(gelu(x)) }; out },
+        .Gather => {
+            let indices = read_floats(input(b, inputs, 1)?)?
+            let out: Vec<f32> = []
+            for index in indices {
+                if !index.is_finite() || index < 0.0 || index >= src.len().to_f32() || index.fract() != 0.0 { fail basalt.core.EngineError.Malformed { area: "gather", message: "invalid index" } }
+                out.push(src[index.to_u64()])
+            }
+            out
+        },
+        .Scatter => {
+            let indices = read_floats(input(b, inputs, 1)?)?
+            let values = read_floats(input(b, inputs, 2)?)?
+            if values.len() != indices.len() { fail basalt.core.EngineError.InvalidConfig { field: "scatter", message: "index/value count" } }
+            let out = src.clone()
+            for j in 0..indices.len() {
+                let index = indices[j]
+                if !index.is_finite() || index < 0.0 || index >= out.len().to_f32() || index.fract() != 0.0 { fail basalt.core.EngineError.Malformed { area: "scatter", message: "invalid index" } }
+                out[index.to_u64()] = values[j]
+            }
+            out
+        },
+        .Route => {
+            if kernel.grid.len() < 1 { fail basalt.core.EngineError.InvalidConfig { field: "route", message: "missing top-k" } }
+            let (ids, weights) = topk(src, kernel.grid[0], true)?
+            let out: Vec<f32> = []
+            for id in ids { out.push(id.to_f32()) }
+            for weight in weights { out.push(weight) }
+            out
+        },
+        .Sample => {
+            if kernel.scalar.len() < 3 || kernel.grid.len() < 2 { fail basalt.core.EngineError.InvalidConfig { field: "sample", message: "temperature, top-p, min-p, top-k and seed required" } }
+            let probs = distribution(src, kernel.scalar[0], kernel.grid[0], kernel.scalar[1], kernel.scalar[2])?
+            let rng = SamplerRng { state: kernel.grid[1] }
+            [draw(mut rng, probs)?.to_f32()]
+        }
+    }
+    let dst = slot(b, outputs[0])?
+    let encoded = write_floats(result)
+    check_range(b.slots[dst].len(), 0, encoded.len())?
+    for j in 0..encoded.len() { b.slots[dst][j] = encoded[j] }
+}
+pub fn cpu_submit(mut b: CpuBackend, stream: StreamId, command: Command) -> Vec<u8> fails { basalt.core.EngineError } {
+    if stream.value != 0 { fail basalt.core.EngineError.Device { message: "CPU supports only stream zero" } }
+    match command {
+        .Upload { dst, offset, data } => {
+            let i = slot(b, dst)?
+            check_range(b.slots[i].len(), offset, data.len())?
+            for j in 0..data.len() { b.slots[i][offset + j] = data[j] }
+            []
+        },
+        .Download { src, offset, bytes } => {
+            let i = slot(b, src)?
+            let buf = b.slots[i].view_of()
+            check_range(buf.len(), offset, bytes)?
+            let out: Vec<u8> = []
+            for j in offset..offset + bytes { out.push(buf[j]) }
+            out
+        },
+        .Copy { src, dst, bytes } => {
+            let data = cpu_submit(mut b, stream, .Download { src, offset: 0, bytes })?
+            cpu_submit(mut b, stream, .Upload { dst, offset: 0, data })?
+            []
+        },
+        .Launch { kernel, inputs, outputs } => { launch(mut b, kernel, inputs, outputs)?; [] }
+    }
+}
+
+/// Explicit CPU provider: `provide { basalt.kernels.Backend.Cpu } { ... }`.
+pub layer Backend.Cpu: Backend {
+    let state: std.sync.Shared<std.sync.Mutex<CpuBackend>> = std.sync.Shared.new_mutex<CpuBackend>(cpu_backend(1073741824))
+    fn allocate(bytes: u64, kind: MemoryKind, device: i32) -> Buffer fails { basalt.core.EngineError } {
+        std.sync.Shared.with_mutex<CpuBackend, Buffer>(state, { mut b => cpu_allocate(mut b, bytes, kind, device) })?
+    }
+    fn release(buffer: BufferId) fails { basalt.core.EngineError } {
+        std.sync.Shared.with_mutex<CpuBackend, ()>(state, { mut b => cpu_release(mut b, buffer) })?
+    }
+    fn submit(stream: StreamId, command: Command) -> Vec<u8> fails { basalt.core.EngineError } {
+        std.sync.Shared.with_mutex<CpuBackend, Vec<u8>>(state, { mut b => cpu_submit(mut b, stream, command) })?
+    }
+    fn synchronize(stream: StreamId) fails { basalt.core.EngineError } {
+        if stream.value != 0 { fail basalt.core.EngineError.Device { message: "invalid CPU stream" } }
+    }
+    fn available(_kind: KernelKind) -> bool { true }
+}

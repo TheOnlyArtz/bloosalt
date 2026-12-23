@@ -1,0 +1,15 @@
+namespace basalt.prefill
+
+/// Execute a prompt in causal order using the same CPU layer path as decode.
+/// Each row is the input embedding (or preceding layer's output).
+pub fn cpu_layer_rows(weights: basalt.dense.LayerWeights, move state: basalt.dense.LayerState, rows: [f32], width: u64, heads: u64, kv_heads: u64, head_dim: u64, value_dim: u64, window: u64, epsilon: f32) -> (Vec<f32>, basalt.dense.LayerState) fails { basalt.core.EngineError } {
+    if width == 0 || rows.len() % width != 0 { fail basalt.core.EngineError.Malformed { area: "prefill", message: "embedding rows not aligned" } }
+    let current = move state
+    let output: Vec<f32> = []
+    for t in 0..rows.len() / width {
+        let (next, updated) = basalt.dense.transformer_step(weights, move current, rows[t * width..(t + 1) * width], heads, kv_heads, head_dim, value_dim, window, epsilon)?
+        current = move updated
+        for v in next { output.push(v) }
+    }
+    (output, move current)
+}

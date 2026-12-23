@@ -1,0 +1,47 @@
+namespace basalt.dense
+
+/// GGML output-major projections for one causal GQA transformer layer.
+/// KV arrays are token-major. The caller owns them and appends only after all
+/// projection and attention validation has succeeded.
+pub struct LayerWeights {
+    pub q: Vec<f32>, pub k: Vec<f32>, pub v: Vec<f32>, pub o: Vec<f32>,
+    pub gate: Vec<f32>, pub up: Vec<f32>, pub down: Vec<f32>,
+    pub attention_norm: Vec<f32>, pub ffn_norm: Vec<f32>
+}
+pub struct LayerState { pub keys: Vec<f32>, pub values: Vec<f32> }
+pub fn empty_layer_state() -> LayerState { LayerState { keys: [], values: [] } }
+
+pub fn transformer_step(w: LayerWeights, move state: LayerState, hidden: [f32], heads: u64, kv_heads: u64, head_dim: u64, value_dim: u64, window: u64, epsilon: f32) -> (Vec<f32>, LayerState) fails { basalt.core.EngineError } {
+    let width = hidden.len()
+    if width == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || head_dim == 0 || value_dim == 0 || heads > 18446744073709551615u64 / head_dim || kv_heads > 18446744073709551615u64 / head_dim || kv_heads > 18446744073709551615u64 / value_dim || w.attention_norm.len() != width || w.ffn_norm.len() != width {
+        fail basalt.core.EngineError.InvalidConfig { field: "dense layer", message: "invalid head or norm geometry" }
+    }
+    let qdim = heads * head_dim
+    let kdim = kv_heads * head_dim
+    let vdim = kv_heads * value_dim
+    if state.keys.len() % kdim != 0 || state.values.len() != state.keys.len() / kdim * vdim {
+        fail basalt.core.EngineError.Malformed { area: "KV state", message: "key and value positions differ" }
+    }
+    let normalized = basalt.kernels.rms_norm(hidden, w.attention_norm, epsilon)?
+    let query = basalt.kernels.gemv(w.q, normalized, qdim)?
+    let key = basalt.kernels.gemv(w.k, normalized, kdim)?
+    let value = basalt.kernels.gemv(w.v, normalized, vdim)?
+    let position = state.keys.len() / kdim
+    for x in key { state.keys.push(x) }
+    for x in value { state.values.push(x) }
+    let context = basalt.kernels.attention(query, state.keys, state.values, position, heads, kv_heads, head_dim, value_dim, window)?
+    let output = basalt.kernels.gemv(w.o, context, width)?
+    let residual: Vec<f32> = []
+    for i in 0..width { residual.push(hidden[i] + output[i]) }
+    let feed = basalt.kernels.rms_norm(residual, w.ffn_norm, epsilon)?
+    if w.gate.len() != w.up.len() || w.gate.len() % width != 0 || w.gate.len() == 0 { fail basalt.core.EngineError.Malformed { area: "dense FFN", message: "gate/up dimensions" } }
+    let expanded = w.gate.len() / width
+    let gates = basalt.kernels.gemv(w.gate, feed, expanded)?
+    let ups = basalt.kernels.gemv(w.up, feed, expanded)?
+    let fused: Vec<f32> = []
+    for i in 0..expanded { fused.push(basalt.kernels.silu(gates[i]) * ups[i]) }
+    let projection = basalt.kernels.gemv(w.down, fused, width)?
+    let result: Vec<f32> = []
+    for i in 0..width { result.push(residual[i] + projection[i]) }
+    (result, state)
+}

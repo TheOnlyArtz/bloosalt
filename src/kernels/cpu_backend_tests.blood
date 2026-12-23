@@ -1,0 +1,32 @@
+namespace basalt.kernels
+
+test "CPU buffer roundtrip and f32 matmul launch" {
+    let b = cpu_backend(128)
+    let a = cpu_allocate(mut b, 8, .Host, 0)?
+    let x = cpu_allocate(mut b, 8, .Host, 0)?
+    let y = cpu_allocate(mut b, 4, .Host, 0)?
+    cpu_submit(mut b, StreamId { value: 0 }, .Upload { dst: a.id, offset: 0, data: [0, 0, 128, 63, 0, 0, 0, 64] })?
+    cpu_submit(mut b, StreamId { value: 0 }, .Upload { dst: x.id, offset: 0, data: [0, 0, 64, 64, 0, 0, 128, 64] })?
+    let kernel = Kernel { kind: .Matmul, grid: [1, 2, 1], block: [], scalar: [] }
+    cpu_submit(mut b, StreamId { value: 0 }, .Launch { kernel, inputs: [a.id, x.id], outputs: [y.id] })?
+    let got = cpu_submit(mut b, StreamId { value: 0 }, .Download { src: y.id, offset: 0, bytes: 4 })?
+    assert got == [0, 0, 48, 65]
+    cpu_release(mut b, a.id)?
+    let rejected = try {
+        cpu_submit(mut b, StreamId { value: 0 }, .Download { src: a.id, offset: 0, bytes: 1 })?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+test "CPU Q2 K group scale and minimum" {
+    let bytes = Vec.filled<u8>(84, 0)
+    bytes[0] = 0x21
+    bytes[16] = 0x03
+    bytes[80] = 0x00
+    bytes[81] = 0x3c
+    bytes[82] = 0x00
+    bytes[83] = 0x38
+    let row = dequant_block(.Q2_K, bytes)?
+    assert row[0] == 2.0
+    assert row[1] == -1.0
+}
