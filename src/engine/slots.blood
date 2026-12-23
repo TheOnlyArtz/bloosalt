@@ -97,7 +97,7 @@ pub fn Slots.admit(mut slots: Slots, id: u64, slot: u64) -> bool {
 
 pub fn Slots.cancel(mut slots: Slots, id: u64) -> bool {
     for r in mut slots.requests {
-        if r.id == id && r.phase != .Finished && r.phase != .Failed {
+        if r.id == id && r.phase != .Finished && r.phase != .Failed && r.phase != .Cancelled {
             r.phase = .Cancelled
             r.finish = "cancelled"
             r.slot = .None

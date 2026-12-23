@@ -1,0 +1,254 @@
+namespace basalt.model
+
+/// Load only architectures with an implemented CPU token forward. Geometry-only models fail closed.
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> LoadedModel fails { basalt.core.EngineError } {
+    let name = basalt.artifact.metadata_string(file, "general.architecture") ?? basalt.artifact.metadata_string(file, "arch") ?? fail basalt.core.EngineError.Malformed { area: "model", message: "missing general.architecture" }
+    let arch = match basalt.core.ModelArch.from_name(name) {
+        .Some(arch) => arch,
+        .None => fail basalt.core.EngineError.Unsupported { feature: "unknown model architecture" }
+    }
+    match arch {
+        .Qwen4Exp => fail basalt.core.EngineError.Unsupported { feature: "Qwen4Exp cannot checkpoint recurrent and indexed cache yet" },
+        .Qwen35 => .Qwen35(basalt.models.qwen35.load(move file, req)?),
+        .Qwen36 => .Qwen36(basalt.models.qwen35.load(move file, req)?),
+        .Qwen38 => .Qwen38(basalt.models.qwen35.load(move file, req)?),
+        .DeepSeek41 => .DeepSeek41(basalt.models.deepseek41.load(move file, req)?),
+        .Hy4Flash => fail basalt.core.EngineError.Unsupported { feature: "Hy4Flash CPU forward is unavailable" },
+        .Inkling2 => .Inkling2(basalt.models.inkling2.load(move file, req)?),
+        .Ernie55 => fail basalt.core.EngineError.Unsupported { feature: "Ernie55 CPU forward is unavailable" },
+        .Gemma4 => .Gemma4(basalt.models.gemma4.load(move file, req)?),
+        .Glm5Next => .Glm5Next(basalt.models.glm5next.load(move file, req)?),
+    }
+}
+
+pub fn make_session(model: LoadedModel, slot: u64, req: basalt.core.LoadRequest) -> SessionState fails { basalt.core.EngineError } {
+    match model {
+        .Qwen4Exp(m) => .Qwen4Exp(basalt.models.qwen4exp.make_session(m, slot, req)?),
+        .Qwen35(m) => .Qwen35(basalt.models.qwen35.make_session(m, slot, req)?),
+        .Qwen36(m) => .Qwen36(basalt.models.qwen35.make_session(m, slot, req)?),
+        .Qwen38(m) => .Qwen38(basalt.models.qwen35.make_session(m, slot, req)?),
+        .DeepSeek41(m) => .DeepSeek41(basalt.models.deepseek41.make_session(m, slot, req)?),
+        .Hy4Flash(m) => .Hy4Flash(basalt.models.hy4flash.make_session(m, slot, req)?),
+        .Inkling2(m) => .Inkling2(basalt.models.inkling2.make_session(m, slot, req)?),
+        .Ernie55(m) => .Ernie55(basalt.models.ernie55.make_session(m, slot, req)?),
+        .Gemma4(m) => .Gemma4(basalt.models.gemma4.make_session(m, slot, req)?),
+        .Glm5Next(m) => .Glm5Next(basalt.models.glm5next.make_session(m, slot, req)?),
+    }
+}
+
+pub fn decode_window(mut model: LoadedModel, mut session: SessionState, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    match (model, session) {
+        (.Qwen4Exp(m), .Qwen4Exp(s)) => basalt.models.qwen4exp.decode_window(mut m, mut s, req)?,
+        (.Qwen35(m), .Qwen35(s)) => basalt.models.qwen35.decode_window(mut m, mut s, req)?,
+        (.Qwen36(m), .Qwen36(s)) => basalt.models.qwen35.decode_window(mut m, mut s, req)?,
+        (.Qwen38(m), .Qwen38(s)) => basalt.models.qwen35.decode_window(mut m, mut s, req)?,
+        (.DeepSeek41(m), .DeepSeek41(s)) => basalt.models.deepseek41.decode_window(mut m, mut s, req)?,
+        (.Hy4Flash(m), .Hy4Flash(s)) => fail basalt.core.EngineError.Unsupported { feature: "decode_window unavailable for Hy4Flash" },
+        (.Inkling2(m), .Inkling2(s)) => basalt.models.inkling2.decode_window(mut m, mut s, req)?,
+        (.Ernie55(m), .Ernie55(s)) => fail basalt.core.EngineError.Unsupported { feature: "decode_window unavailable for Ernie55" },
+        (.Gemma4(m), .Gemma4(s)) => basalt.models.gemma4.decode_window(mut m, mut s, req)?,
+        (.Glm5Next(m), .Glm5Next(s)) => basalt.models.glm5next.decode_window(mut m, mut s, req)?,
+        _ => fail basalt.core.EngineError.InvalidConfig { field: "session", message: "model and session architecture differ" },
+    }
+}
+
+pub fn prefill_chunk(mut model: LoadedModel, mut session: SessionState, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    match (model, session) {
+        (.Qwen4Exp(m), .Qwen4Exp(s)) => basalt.models.qwen4exp.prefill_chunk(mut m, mut s, req)?,
+        (.Qwen35(m), .Qwen35(s)) => basalt.models.qwen35.prefill_chunk(mut m, mut s, req)?,
+        (.Qwen36(m), .Qwen36(s)) => basalt.models.qwen35.prefill_chunk(mut m, mut s, req)?,
+        (.Qwen38(m), .Qwen38(s)) => basalt.models.qwen35.prefill_chunk(mut m, mut s, req)?,
+        (.DeepSeek41(m), .DeepSeek41(s)) => basalt.models.deepseek41.prefill_chunk(mut m, mut s, req)?,
+        (.Hy4Flash(m), .Hy4Flash(s)) => fail basalt.core.EngineError.Unsupported { feature: "prefill_chunk unavailable for Hy4Flash" },
+        (.Inkling2(m), .Inkling2(s)) => basalt.models.inkling2.prefill_chunk(mut m, mut s, req)?,
+        (.Ernie55(m), .Ernie55(s)) => fail basalt.core.EngineError.Unsupported { feature: "prefill_chunk unavailable for Ernie55" },
+        (.Gemma4(m), .Gemma4(s)) => basalt.models.gemma4.prefill_chunk(mut m, mut s, req)?,
+        (.Glm5Next(m), .Glm5Next(s)) => basalt.models.glm5next.prefill_chunk(mut m, mut s, req)?,
+        _ => fail basalt.core.EngineError.InvalidConfig { field: "session", message: "model and session architecture differ" },
+    }
+}
+
+pub fn save_cells(mut session: SessionState, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    match session {
+        .Qwen4Exp(s) => fail basalt.core.EngineError.Unsupported { feature: "save_cells unavailable for Qwen4Exp" },
+        .Qwen35(s) => basalt.models.qwen35.save_cells(mut s, positions)?,
+        .Qwen36(s) => basalt.models.qwen35.save_cells(mut s, positions)?,
+        .Qwen38(s) => basalt.models.qwen35.save_cells(mut s, positions)?,
+        .DeepSeek41(s) => basalt.models.deepseek41.save_cells(mut s, positions)?,
+        .Hy4Flash(s) => fail basalt.core.EngineError.Unsupported { feature: "save_cells unavailable for Hy4Flash" },
+        .Inkling2(s) => basalt.models.inkling2.save_cells(mut s, positions)?,
+        .Ernie55(s) => fail basalt.core.EngineError.Unsupported { feature: "save_cells unavailable for Ernie55" },
+        .Gemma4(s) => basalt.models.gemma4.save_cells(mut s, positions)?,
+        .Glm5Next(s) => basalt.models.glm5next.save_cells(mut s, positions)?,
+    }
+}
+
+pub fn restore_cells(mut session: SessionState, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    match session {
+        .Qwen4Exp(s) => fail basalt.core.EngineError.Unsupported { feature: "restore_cells unavailable for Qwen4Exp" },
+        .Qwen35(s) => basalt.models.qwen35.restore_cells(mut s, kv, positions)?,
+        .Qwen36(s) => basalt.models.qwen35.restore_cells(mut s, kv, positions)?,
+        .Qwen38(s) => basalt.models.qwen35.restore_cells(mut s, kv, positions)?,
+        .DeepSeek41(s) => basalt.models.deepseek41.restore_cells(mut s, kv, positions)?,
+        .Hy4Flash(s) => fail basalt.core.EngineError.Unsupported { feature: "restore_cells unavailable for Hy4Flash" },
+        .Inkling2(s) => basalt.models.inkling2.restore_cells(mut s, kv, positions)?,
+        .Ernie55(s) => fail basalt.core.EngineError.Unsupported { feature: "restore_cells unavailable for Ernie55" },
+        .Gemma4(s) => basalt.models.gemma4.restore_cells(mut s, kv, positions)?,
+        .Glm5Next(s) => basalt.models.glm5next.restore_cells(mut s, kv, positions)?,
+    }
+}
+
+pub fn running_state(mut session: SessionState, pos: i64, save: bool) -> RunningState fails { basalt.core.EngineError } {
+    match session {
+        .Qwen4Exp(s) => fail basalt.core.EngineError.Unsupported { feature: "running_state unavailable for Qwen4Exp" },
+        .Qwen35(s) => basalt.models.qwen35.running_state(mut s, pos, save)?,
+        .Qwen36(s) => basalt.models.qwen35.running_state(mut s, pos, save)?,
+        .Qwen38(s) => basalt.models.qwen35.running_state(mut s, pos, save)?,
+        .DeepSeek41(s) => basalt.models.deepseek41.running_state(mut s, pos, save)?,
+        .Hy4Flash(s) => fail basalt.core.EngineError.Unsupported { feature: "running_state unavailable for Hy4Flash" },
+        .Inkling2(s) => basalt.models.inkling2.running_state(mut s, pos, save)?,
+        .Ernie55(s) => fail basalt.core.EngineError.Unsupported { feature: "running_state unavailable for Ernie55" },
+        .Gemma4(s) => basalt.models.gemma4.running_state(mut s, pos, save)?,
+        .Glm5Next(s) => basalt.models.glm5next.running_state(mut s, pos, save)?,
+    }
+}
+
+pub fn running_restored(mut session: SessionState, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    match session {
+        .Qwen4Exp(s) => fail basalt.core.EngineError.Unsupported { feature: "running_restored unavailable for Qwen4Exp" },
+        .Qwen35(s) => basalt.models.qwen35.running_restored(mut s, pos, head)?,
+        .Qwen36(s) => basalt.models.qwen35.running_restored(mut s, pos, head)?,
+        .Qwen38(s) => basalt.models.qwen35.running_restored(mut s, pos, head)?,
+        .DeepSeek41(s) => basalt.models.deepseek41.running_restored(mut s, pos, head)?,
+        .Hy4Flash(s) => fail basalt.core.EngineError.Unsupported { feature: "running_restored unavailable for Hy4Flash" },
+        .Inkling2(s) => basalt.models.inkling2.running_restored(mut s, pos, head)?,
+        .Ernie55(s) => fail basalt.core.EngineError.Unsupported { feature: "running_restored unavailable for Ernie55" },
+        .Gemma4(s) => basalt.models.gemma4.running_restored(mut s, pos, head)?,
+        .Glm5Next(s) => basalt.models.glm5next.running_restored(mut s, pos, head)?,
+    }
+}
+
+pub fn draft_begin(mut model: LoadedModel, mut session: SessionState, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    match (model, session) {
+        (.Qwen4Exp(m), .Qwen4Exp(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_begin unavailable for Qwen4Exp" },
+        (.Qwen35(m), .Qwen35(s)) => basalt.models.qwen35.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.Qwen36(m), .Qwen36(s)) => basalt.models.qwen35.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.Qwen38(m), .Qwen38(s)) => basalt.models.qwen35.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.DeepSeek41(m), .DeepSeek41(s)) => basalt.models.deepseek41.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.Hy4Flash(m), .Hy4Flash(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_begin unavailable for Hy4Flash" },
+        (.Inkling2(m), .Inkling2(s)) => basalt.models.inkling2.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.Ernie55(m), .Ernie55(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_begin unavailable for Ernie55" },
+        (.Gemma4(m), .Gemma4(s)) => basalt.models.gemma4.draft_begin(mut m, mut s, anchor, pos, n)?,
+        (.Glm5Next(m), .Glm5Next(s)) => basalt.models.glm5next.draft_begin(mut m, mut s, anchor, pos, n)?,
+        _ => fail basalt.core.EngineError.InvalidConfig { field: "session", message: "model and session architecture differ" },
+    }
+}
+
+pub fn draft_end(mut model: LoadedModel, mut session: SessionState, max_n: i32) -> Drafts fails { basalt.core.EngineError } {
+    match (model, session) {
+        (.Qwen4Exp(m), .Qwen4Exp(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_end unavailable for Qwen4Exp" },
+        (.Qwen35(m), .Qwen35(s)) => basalt.models.qwen35.draft_end(mut m, mut s, max_n)?,
+        (.Qwen36(m), .Qwen36(s)) => basalt.models.qwen35.draft_end(mut m, mut s, max_n)?,
+        (.Qwen38(m), .Qwen38(s)) => basalt.models.qwen35.draft_end(mut m, mut s, max_n)?,
+        (.DeepSeek41(m), .DeepSeek41(s)) => basalt.models.deepseek41.draft_end(mut m, mut s, max_n)?,
+        (.Hy4Flash(m), .Hy4Flash(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_end unavailable for Hy4Flash" },
+        (.Inkling2(m), .Inkling2(s)) => basalt.models.inkling2.draft_end(mut m, mut s, max_n)?,
+        (.Ernie55(m), .Ernie55(s)) => fail basalt.core.EngineError.Unsupported { feature: "draft_end unavailable for Ernie55" },
+        (.Gemma4(m), .Gemma4(s)) => basalt.models.gemma4.draft_end(mut m, mut s, max_n)?,
+        (.Glm5Next(m), .Glm5Next(s)) => basalt.models.glm5next.draft_end(mut m, mut s, max_n)?,
+        _ => fail basalt.core.EngineError.InvalidConfig { field: "session", message: "model and session architecture differ" },
+    }
+}
+
+/// Drafting is not advertised until a model has an attached, checkpointable verifier.
+pub fn draft_capacity(model: LoadedModel) -> i32 { 0 }
+
+pub fn max_window(model: LoadedModel) -> i64 fails { basalt.core.EngineError } {
+    match model {
+        .Qwen4Exp(m) => fail basalt.core.EngineError.Unsupported { feature: "max_window unavailable for Qwen4Exp" },
+        .Qwen35(m) => basalt.models.qwen35.max_window(m),
+        .Qwen36(m) => basalt.models.qwen35.max_window(m),
+        .Qwen38(m) => basalt.models.qwen35.max_window(m),
+        .DeepSeek41(m) => fail basalt.core.EngineError.Unsupported { feature: "max_window unavailable for DeepSeek41" },
+        .Hy4Flash(m) => fail basalt.core.EngineError.Unsupported { feature: "max_window unavailable for Hy4Flash" },
+        .Inkling2(m) => basalt.models.inkling2.max_window(m),
+        .Ernie55(m) => fail basalt.core.EngineError.Unsupported { feature: "max_window unavailable for Ernie55" },
+        .Gemma4(m) => basalt.models.gemma4.max_window(m),
+        .Glm5Next(m) => fail basalt.core.EngineError.Unsupported { feature: "max_window unavailable for Glm5Next" },
+    }
+}
+
+pub fn max_verify_window(model: LoadedModel) -> i64 fails { basalt.core.EngineError } {
+    match model {
+        .Qwen4Exp(m) => fail basalt.core.EngineError.Unsupported { feature: "max_verify_window unavailable for Qwen4Exp" },
+        .Qwen35(m) => basalt.models.qwen35.max_verify_window(m),
+        .Qwen36(m) => basalt.models.qwen35.max_verify_window(m),
+        .Qwen38(m) => basalt.models.qwen35.max_verify_window(m),
+        .DeepSeek41(m) => fail basalt.core.EngineError.Unsupported { feature: "max_verify_window unavailable for DeepSeek41" },
+        .Hy4Flash(m) => fail basalt.core.EngineError.Unsupported { feature: "max_verify_window unavailable for Hy4Flash" },
+        .Inkling2(m) => basalt.models.inkling2.max_verify_window(m),
+        .Ernie55(m) => fail basalt.core.EngineError.Unsupported { feature: "max_verify_window unavailable for Ernie55" },
+        .Gemma4(m) => basalt.models.gemma4.max_verify_window(m),
+        .Glm5Next(m) => fail basalt.core.EngineError.Unsupported { feature: "max_verify_window unavailable for Glm5Next" },
+    }
+}
+
+pub fn window_limit(model: LoadedModel) -> i64 fails { basalt.core.EngineError } {
+    match model {
+        .Qwen4Exp(m) => fail basalt.core.EngineError.Unsupported { feature: "window_limit unavailable for Qwen4Exp" },
+        .Qwen35(m) => basalt.models.qwen35.window_limit(m),
+        .Qwen36(m) => basalt.models.qwen35.window_limit(m),
+        .Qwen38(m) => basalt.models.qwen35.window_limit(m),
+        .DeepSeek41(m) => fail basalt.core.EngineError.Unsupported { feature: "window_limit unavailable for DeepSeek41" },
+        .Hy4Flash(m) => fail basalt.core.EngineError.Unsupported { feature: "window_limit unavailable for Hy4Flash" },
+        .Inkling2(m) => basalt.models.inkling2.window_limit(m),
+        .Ernie55(m) => fail basalt.core.EngineError.Unsupported { feature: "window_limit unavailable for Ernie55" },
+        .Gemma4(m) => basalt.models.gemma4.window_limit(m),
+        .Glm5Next(m) => fail basalt.core.EngineError.Unsupported { feature: "window_limit unavailable for Glm5Next" },
+    }
+}
+
+pub fn own_window(model: LoadedModel) -> i64 fails { basalt.core.EngineError } {
+    match model {
+        .Qwen4Exp(m) => fail basalt.core.EngineError.Unsupported { feature: "own_window unavailable for Qwen4Exp" },
+        .Qwen35(m) => basalt.models.qwen35.own_window(m),
+        .Qwen36(m) => basalt.models.qwen35.own_window(m),
+        .Qwen38(m) => basalt.models.qwen35.own_window(m),
+        .DeepSeek41(m) => fail basalt.core.EngineError.Unsupported { feature: "own_window unavailable for DeepSeek41" },
+        .Hy4Flash(m) => fail basalt.core.EngineError.Unsupported { feature: "own_window unavailable for Hy4Flash" },
+        .Inkling2(m) => basalt.models.inkling2.own_window(m),
+        .Ernie55(m) => fail basalt.core.EngineError.Unsupported { feature: "own_window unavailable for Ernie55" },
+        .Gemma4(m) => basalt.models.gemma4.own_window(m),
+        .Glm5Next(m) => fail basalt.core.EngineError.Unsupported { feature: "own_window unavailable for Glm5Next" },
+    }
+}
+
+pub fn expert_counts(session: SessionState) -> ExpertCounts {
+    match session {
+        .Qwen4Exp(s) => basalt.models.qwen4exp.expert_counts(s),
+        .Qwen35(s) => basalt.models.qwen35.expert_counts(s),
+        .Qwen36(s) => basalt.models.qwen35.expert_counts(s),
+        .Qwen38(s) => basalt.models.qwen35.expert_counts(s),
+        .DeepSeek41(s) => basalt.models.deepseek41.expert_counts(s),
+        .Hy4Flash(s) => ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 },
+        .Inkling2(s) => basalt.models.inkling2.expert_counts(s),
+        .Ernie55(s) => ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 },
+        .Gemma4(s) => basalt.models.gemma4.expert_counts(s),
+        .Glm5Next(s) => basalt.models.glm5next.expert_counts(s),
+    }
+}
+
+pub fn kv_bytes(session: SessionState) -> u64 fails { basalt.core.EngineError } {
+    match session {
+        .Qwen4Exp(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for Qwen4Exp" },
+        .Qwen35(s) => basalt.models.qwen35.kv_bytes(s),
+        .Qwen36(s) => basalt.models.qwen35.kv_bytes(s),
+        .Qwen38(s) => basalt.models.qwen35.kv_bytes(s),
+        .DeepSeek41(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for DeepSeek41" },
+        .Hy4Flash(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for Hy4Flash" },
+        .Inkling2(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for Inkling2" },
+        .Ernie55(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for Ernie55" },
+        .Gemma4(s) => basalt.models.gemma4.kv_bytes(s),
+        .Glm5Next(s) => fail basalt.core.EngineError.Unsupported { feature: "kv_bytes unavailable for Glm5Next" },
+    }
+}

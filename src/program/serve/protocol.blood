@@ -45,12 +45,12 @@ pub fn parse(line: str) -> Command fails { basalt.core.EngineError } {
     }
     if name == "PROBE" { return .Probe { argument: line.clone() } }
     if name == "GEN" || name == "BGEN" || name == "SGEN" {
-        let batch = name != "GEN"
-        let off: u64 = if batch { 1 } else { 0 }
+        let batch = name == "BGEN"
+        let off: u64 = if name != "GEN" { 1 } else { 0 }
         if fields.len() != off + 3 {
             fail basalt.core.EngineError.Malformed { area: "protocol", message: "expected slot, limit and comma-separated token ids without trailing fields" }
         }
-        let slot: Option<u64> = if batch { .Some(decimal(fields[1])?.to_u64()) } else { .None }
+        let slot: Option<u64> = if name != "GEN" { .Some(decimal(fields[1])?.to_u64()) } else { .None }
         let limit = decimal(fields[off + 1])?
         if limit == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "limit must be positive" } }
         let ids: Vec<i32> = []

@@ -1,0 +1,5 @@
+# Scheduler completion pass (static only)
+
+Implemented a model-backed `basalt.scheduler.Engine` with session allocation, queued multi-slot rounds, absolute-grid prefill, first-token sampling from prefill logits, subsequent decode, cancellation/event drain, and KV + recurrent-state preemption/restoration. Added exact-size framed text/image header parsing, numeric and refusal fixtures; fixed slot ownership and checkpoint-prefix completeness. Blood was not run or installed.
+
+Integration blockers: `src/model/dispatch.blood` is still absent at inspection time. Scheduler calls `basalt.model.load`, `make_session`, `prefill_chunk`, `decode_window`, `save_cells`, `restore_cells`, `running_state`, and `running_restored`; dispatch owner must publish those signatures. No transport invocation, tokenizer bridge for text frames, EOS metadata discovery, grammar guard, disk checkpoint backing or full speculative model verifier is available from current seams. `SamplingParams` has no grammar/bias/stop fields, and `core.Result` has no row logprobs. HTTP ownership is elsewhere. These features must not be advertised as working.

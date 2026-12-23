@@ -1,0 +1,38 @@
+namespace basalt.model
+
+priv fn file_with_arch(arch: str) -> basalt.artifact.ModelFile {
+    basalt.artifact.ModelFile { shards: [], tensors: [], sections: [], metadata: [
+        basalt.artifact.Metadata { key: "general.architecture", value: .String(arch.to_owned()) }
+    ] }
+}
+
+priv fn request() -> basalt.core.LoadRequest {
+    basalt.core.LoadRequest {
+        paths: [], diag_dump: "", diag_tier_ram: 0, diag_tier_vram: 0,
+        gpus: basalt.core.GpuCards { mode: .One, cards: [], given: [], diag_cut: 0, diag_same: false },
+        max_context: 16, sessions: 1, vision: false, expert_profile: "", expert_cache: 0,
+        resident_budget: 0, pool_workers: 0, pool_affinity: .All, pool_affinity_given: false,
+        peer_reserve_mib: 0, prompt_skip: false, vram_reserve_mib: 0, vram_reserve_given: false,
+        spec: 0, draft: false, drafter_device: 0, profile_dir: "", draft_experts: 0,
+        diag_tier_frozen: false, kv: "", ple_io: "", rope: basalt.core.RopeFlags {
+            type_name: "", scale: 0.0, freq_base: 0.0, freq_scale: 0.0, orig_ctx: 0.0,
+            ext_factor: -1.0, attn_factor: 0.0, beta_fast: 0.0, beta_slow: 0.0
+        }, route: basalt.core.RouteFlags { tail_skip: -1, prior: -1.0 },
+        kv_resident: 0, kv_pool: false, diag_rows: 0, diag_mtp_drafter: false
+    }
+}
+
+test "unknown architecture cannot create a session" {
+    let result = try { load(file_with_arch("foreign"), request()) }
+    assert result is .Err(basalt.core.EngineError.Unsupported { .. })
+}
+
+test "geometry-only families do not advertise inference" {
+    let result = try { load(file_with_arch("hy4flash"), request()) }
+    assert result is .Err(basalt.core.EngineError.Unsupported { .. })
+}
+
+test "aliases resolve before family admission" {
+    assert basalt.core.ModelArch.from_name("glm5-next") == .Some(.Glm5Next)
+    assert basalt.core.ModelArch.from_name("qwen35moe") == .Some(.Qwen35)
+}

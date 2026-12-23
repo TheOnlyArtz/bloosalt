@@ -26,7 +26,7 @@ test "preempting releases a slot without losing the prompt offset" {
 
 test "checkpoints choose the longest matching complete prefix" {
     let cache = checkpoints(100)
-    let entry = Checkpoint { prompt: [1, 2, 3], positions: 2, cells: [], head: [1], stamp: 0 }
+    let entry = Checkpoint { prompt: [1, 2], positions: 2, cells: [], head: [1], stamp: 0 }
     assert cache.park(move entry)
     assert cache.best([1, 2, 4]) == .Some(0)
     assert cache.best([1, 7, 4]) == .None

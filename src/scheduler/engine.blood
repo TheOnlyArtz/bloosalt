@@ -54,6 +54,23 @@ pub fn cancel(mut engine: Engine, id: u64) -> bool {
     true
 }
 
+/// Release an occupied line without losing the exact KV and recurrent position.
+/// Saving happens before the slot is made available to another request.
+pub fn preempt(mut engine: Engine, id: u64) -> bool fails { basalt.core.EngineError } {
+    for i in 0..engine.slots.requests.len() {
+        let r = engine.slots.requests[i]
+        if r.id != id || (r.phase != .Reading && r.phase != .Decoding) { continue }
+        let slot = match r.slot { .Some(s) => s, .None => return false }
+        let position = r.read + if r.produced > 0 { r.produced - 1 } else { 0 }
+        let cells = basalt.model.save_cells(mut engine.sessions[slot], position)?
+        let state = basalt.model.running_state(mut engine.sessions[slot], position, true)?
+        if !engine.slots.preempt(id, move cells, state.head) { return false }
+        engine.events.push(basalt.program.serve.Event { id, kind: .Preempted, token: .None, detail: "", position })
+        return true
+    }
+    false
+}
+
 pub fn drain(mut engine: Engine) -> Vec<basalt.program.serve.Event> {
     let events: Vec<basalt.program.serve.Event> = []
     while engine.events.len() > 0 { events.push(engine.events.remove(0) catch { _ => break }) }
@@ -70,8 +87,8 @@ pub fn tick(mut engine: Engine) fails { basalt.core.EngineError } {
         if !engine.slots.admit(waiting, slot) { break }
         for r in mut engine.slots.requests {
             if r.id == waiting && swapped {
-                basalt.model.restore_cells(mut engine.sessions[slot], r.cells.clone(), r.read + r.produced)?
-                basalt.model.running_restored(mut engine.sessions[slot], r.read + r.produced, r.state_head.clone())?
+                basalt.model.restore_cells(mut engine.sessions[slot], r.cells.clone(), r.read + if r.produced > 0 { r.produced - 1 } else { 0 })?
+                basalt.model.running_restored(mut engine.sessions[slot], r.read + if r.produced > 0 { r.produced - 1 } else { 0 }, r.state_head.clone())?
             }
         }
     }
