@@ -69,7 +69,7 @@ pub enum ModelArch { Qwen4Exp, Qwen35, Qwen36, Qwen38, DeepSeek41, Hy4Flash, Ink
 pub fn ModelArch.from_name(name: str) -> Option<ModelArch> {
     match name {
         "flash-next" | "qwen4-exp" | "qwen4exp" => .Some(.Qwen4Exp),
-        "qwen3.5" | "qwen35" => .Some(.Qwen35),
+        "qwen3.5" | "qwen35" | "qwen35moe" => .Some(.Qwen35),
         "qwen3.6" | "qwen36" => .Some(.Qwen36),
         "qwen3.8" | "qwen38" => .Some(.Qwen38),
         "deepseek-v4.1-flash" | "deepseek41" => .Some(.DeepSeek41),
@@ -77,7 +77,7 @@ pub fn ModelArch.from_name(name: str) -> Option<ModelArch> {
         "inkling-2-mini" | "inkling2" => .Some(.Inkling2),
         "ernie-5.5-flash" | "ernie55" => .Some(.Ernie55),
         "gemma-4" | "gemma4" => .Some(.Gemma4),
-        "glm-5.3-flash" | "glm5next" => .Some(.Glm5Next), _ => .None
+        "glm-5.3-flash" | "glm5next" | "glm5-next" => .Some(.Glm5Next), _ => .None
     }
 }
 pub struct TensorShape { pub dims: Vec<u64> }

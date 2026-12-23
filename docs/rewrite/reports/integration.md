@@ -1,0 +1,5 @@
+# Integration agent 16
+
+Read CONTRACTS and all area reports, inventoried all Blood source files, and inspected entry/CLI, adapters, pack/GGUF and family loaders. Modified `src/artifact/pack.blood` to expose typed scalar pack metadata and model-prefixed geometry, preserve JSON arrays, and resolve tensor extents against the declared section. Added JSON metadata access in `model_file.blood`, model architecture aliases in `core/types.blood`, image dependency in `package.blood`, cross-area pure fixtures in `src/rewrite_tests.blood`, and an honest implementation audit.
+
+**Unresolved blocking contracts:** `model/dispatch.blood`, `scheduler/`, and `http/` do not exist; four adapter model families have no `Model` or `Session` types; no family implements the mandated full forward/session API. Backend has a service signature but no provider. The CLI intentionally returns failure after loading, not fabricated generations. Several CPU quant formats, expert packs, grammar/tokenizer parity, portable state, GPU and vision remain absent. None of these may be claimed to be working. No Blood toolchain was run. Concurrent changes outside this integration area were not modified.

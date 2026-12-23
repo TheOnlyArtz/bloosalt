@@ -23,9 +23,8 @@ pub fn Geometry.default() -> Geometry { Geometry {} }
 /// A P6 PPM reader; accepts whitespace/comments in the header, requires maxval 255.
 /// Rejects overlarge dimensions before allocating the RGB buffer.
 pub fn decode_ppm(bytes: [u8], max_pixels: u64) -> Option<Image> {
-    let at: u64 = 0
-    let magic = ppm_number(bytes, mut at)?
-    if magic != 6 { return .None }
+    if bytes.len() < 4 || bytes[0] != 'P' || bytes[1] != '6' { return .None }
+    let at: u64 = 2
     let w = ppm_number(bytes, mut at)?
     let h = ppm_number(bytes, mut at)?
     let maxval = ppm_number(bytes, mut at)?
@@ -86,25 +85,25 @@ pub fn fit_size(w: u64, h: u64, g: Geometry) -> Size {
     let f = g.patch * g.merge
     let min_area = g.min_tokens.to_f64() * f.to_f64() * f.to_f64()
     let max_area = g.max_tokens.to_f64() * f.to_f64() * f.to_f64()
-    let wb = std.u64.max(f, round_even(w.to_f64() / f.to_f64()) * f)
-    let hb = std.u64.max(f, round_even(h.to_f64() / f.to_f64()) * f)
+    let wb = std.num.max<u64>(f, round_even(w.to_f64() / f.to_f64()) * f)
+    let hb = std.num.max<u64>(f, round_even(h.to_f64() / f.to_f64()) * f)
     if wb.to_f64() * hb.to_f64() > max_area {
         let beta = (h.to_f64() * w.to_f64() / max_area).sqrt()
-        wb = std.u64.max(f, (w.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
-        hb = std.u64.max(f, (h.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+        wb = std.num.max<u64>(f, (w.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+        hb = std.num.max<u64>(f, (h.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
     } else if wb.to_f64() * hb.to_f64() < min_area {
         let beta = (min_area / (w.to_f64() * h.to_f64())).sqrt()
-        wb = std.u64.max(f, (w.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
-        hb = std.u64.max(f, (h.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
+        wb = std.num.max<u64>(f, (w.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
+        hb = std.num.max<u64>(f, (h.to_f64() * beta / f.to_f64()).ceil().to_u64() * f)
     }
     while (wb / f) * (hb / f) > g.max_tokens {
         if wb == f && hb == f { break }
-        if hb == f { wb = std.u64.max(f, g.max_tokens * f) }
-        else if wb == f { hb = std.u64.max(f, g.max_tokens * f) }
+        if hb == f { wb = std.num.max<u64>(f, g.max_tokens * f) }
+        else if wb == f { hb = std.num.max<u64>(f, g.max_tokens * f) }
         else {
             let beta = (wb.to_f64() * hb.to_f64() / max_area).sqrt()
-            let w2 = std.u64.max(f, (wb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
-            let h2 = std.u64.max(f, (hb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+            let w2 = std.num.max<u64>(f, (wb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
+            let h2 = std.num.max<u64>(f, (hb.to_f64() / beta / f.to_f64()).floor().to_u64() * f)
             if w2 == wb && h2 == hb {
                 if hb > wb { hb -= f } else { wb -= f }
             } else {
@@ -171,7 +170,7 @@ priv fn resample_axis(input: [u8], iw: u64, ih: u64, out: u64, horizontal: bool)
                     acc += input[(sy * iw + sx) * 3 + c].to_i64() * q
                 }
                 let value = acc >> 22
-                dst.push(std.i64.max(0, std.i64.min(255, value)).to_u8())
+                dst.push(std.num.max<i64>(0, std.num.min<i64>(255, value)).to_u8())
             }
         }
     }

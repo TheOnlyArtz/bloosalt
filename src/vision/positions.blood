@@ -46,7 +46,7 @@ pub fn mrope_positions(ids: [i64], pads: [i64], grids: [MediaGrid], cells: u64) 
         }
         at += grid.rows
         index += 1
-        position += std.u64.max(grid.nx, grid.ny).to_i64()
+        position += std.num.max<u64>(grid.nx, grid.ny).to_i64()
     }
     if index != grids.len() { return .None }
     if ids.len() > 0 {

@@ -6,6 +6,30 @@ priv fn u32_at(data: [u8], at: u64) -> u32 {
 priv fn u64_at(data: [u8], at: u64) -> u64 {
     u32_at(data, at).to_u64() | (u32_at(data, at + 4).to_u64() << 32)
 }
+/// Promote pack JSON scalars to the same typed metadata surface as GGUF.
+priv fn publish_object(object: std.json.Value, prefix: str, mut metadata: Vec<Metadata>) fails { basalt.core.EngineError } {
+    let .Object { keys, values } = object else { fail basalt.core.EngineError.Malformed { area: "pack", message: "metadata group is not an object" } }
+    for i in 0..keys.len() {
+        let key = if prefix == "" { keys[i].clone() } else { "$prefix.${keys[i]}" }
+        let value: MetadataValue = match values[i] {
+            .Str { value } => .String(value.clone()),
+            .Number { .. } => {
+                if values[i].as_i64() is .Some(n) { .Signed(n) }
+                else if values[i].as_u64() is .Some(n) { .Unsigned(n) }
+                else {
+                    let n = values[i].as_f64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "non-finite metadata number" }
+                    let bits = n.to_f32().to_bits()
+                    .Other { tag: 6, bytes: [(bits & 255).to_u8(), ((bits >> 8) & 255).to_u8(), ((bits >> 16) & 255).to_u8(), ((bits >> 24) & 255).to_u8()] }
+                }
+            },
+            .Bool { value } => .Other { tag: 7, bytes: [if value { 1 } else { 0 }] },
+            .List { .. } => .Json(values[i].encode()),
+            .Object { .. } => .Json(values[i].encode()),
+            .Null => fail basalt.core.EngineError.Malformed { area: "pack", message: "null metadata value" }
+        }
+        metadata.push(Metadata { key, value })
+    }
+}
 /// Validates the complete v2 directory before exposing any section or tensor.
 pub fn parse_pack(data: [u8], shard: u64, mut sections: Vec<Section>, mut tensors: Vec<Tensor>, mut metadata: Vec<Metadata>) fails { basalt.core.EngineError } {
     if data.len() < 65536 || data[0] != 'B' || data[1] != 'A' || data[2] != 'S' || data[3] != 'A' || data[4] != 'L' || data[5] != 'T' || data[6] != 'M' || data[7] != 'F' || u32_at(data, 8) != 2 {
@@ -41,19 +65,34 @@ pub fn parse_pack(data: [u8], shard: u64, mut sections: Vec<Section>, mut tensor
         std.json.Bad { .. } => fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid meta JSON" }
     }
     let kv = json.get_view("gguf_kv") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing gguf_kv" }
-    let arch = kv.get_view("general.architecture") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing architecture" }
-    metadata.push(Metadata { key: "general.architecture", value: .String(arch.as_str() ?? "") })
+    publish_object(kv.clone(), "", mut metadata)?
+    if json.get_view("geometry") is .Some(geometry) {
+        let arch = (json.get_view("arch") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing arch" }).as_str() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "arch is not a string" }
+        publish_object(geometry.clone(), arch, mut metadata)?
+    }
+    if json.get_view("arch") is .Some(arch) {
+        metadata.push(Metadata { key: "arch", value: .String(arch.as_str() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "arch is not a string" }) })
+    }
+    if kv.get_view("general.architecture") is .None {
+        let arch = (json.get_view("arch") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing architecture" }).as_str() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid architecture" }
+        metadata.push(Metadata { key: "general.architecture", value: .String(arch) })
+    }
     let entries = json.get_view("tensors") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing tensor index" }
-    let pool = section(sections, shard, "gguf")?
     let .Object { keys, values } = entries.clone() else { fail basalt.core.EngineError.Malformed { area: "pack", message: "tensor index is not an object" } }
     for i in 0..keys.len() {
         let name = keys[i].clone()
+        for previous in tensors {
+            if previous.name == name { fail basalt.core.EngineError.Malformed { area: "pack", message: "duplicate tensor across shards" } }
+        }
         let spec = values[i]
         let off = (spec.get_view("offset") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "tensor offset missing" }).as_u64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor offset" }
         let len = (spec.get_view("bytes") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "tensor size missing" }).as_u64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor size" }
         let id = (spec.get_view("type_id") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "tensor type missing" }).as_i64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor type" }
+        if id < 0 || id > 2147483647 { fail basalt.core.EngineError.Unsupported { feature: "pack tensor type" } }
         let dtype = basalt.core.DType.from_id(id.to_i32()) ?? fail basalt.core.EngineError.Unsupported { feature: "pack tensor type" }
-        if off % 4096 != 0 || off > pool.bytes || len > pool.bytes - off { fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor extent" } }
+        let section_name = if spec.get_view("section") is .Some(s) { s.as_str() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor section" } } else { "gguf" }
+        let pool = section(sections, shard, section_name)?
+        if off > pool.bytes || len > pool.bytes - off { fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor extent" } }
         let dims: Vec<u64> = []
         let shape = spec.get_view("shape") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing shape" }
         let .List { items } = shape.clone() else { fail basalt.core.EngineError.Malformed { area: "pack", message: "shape is not an array" } }

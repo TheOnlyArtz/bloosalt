@@ -1,0 +1,46 @@
+namespace basalt
+
+test "model aliases resolve to registered architecture families" {
+    assert basalt.core.ModelArch.from_name("qwen35moe") == .Some(.Qwen35)
+    assert basalt.core.ModelArch.from_name("glm5-next") == .Some(.Glm5Next)
+    assert basalt.core.ModelArch.from_name("not-a-model") == .None
+}
+
+test "quantized zero block expands to real zero values" {
+    let block: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let values = basalt.kernels.dequant_block(.Q4_0, block.view_of())?
+    assert values.len() == 32
+    assert values[0] == 0.0
+    assert values[31] == 0.0
+}
+
+test "small CPU forward projection and sampling agree" {
+    let projected = basalt.kernels.gemv([1.0, 2.0, 3.0, 4.0], [2.0, 1.0], 2)?
+    assert projected.len() == 2
+    assert projected[0] == 4.0
+    assert projected[1] == 10.0
+    assert basalt.kernels.greedy(projected.view_of())? == 1
+}
+
+test "literal tokenizer and grammar only accept allowed bytes" {
+    let tokenizer = basalt.tokenizer.from_tables(["a", "b"], [], [], "", false, false)?
+    let ids = basalt.tokenizer.encode(tokenizer, "a")?
+    assert ids.len() == 1
+    assert basalt.tokenizer.decode(tokenizer, ids.view_of())? == "a"
+    let guard = basalt.grammar.literal_grammar("root ::= \"a\"", tokenizer)?
+    assert basalt.grammar.allowed_bytes(guard, [97])
+    assert !basalt.grammar.allowed_bytes(guard, [98])
+}
+
+test "pack without valid header is rejected before reading metadata" {
+    let sections: Vec<basalt.artifact.Section> = []
+    let tensors: Vec<basalt.artifact.Tensor> = []
+    let metadata: Vec<basalt.artifact.Metadata> = []
+    let bad: Vec<u8> = [0, 1, 2]
+    let result = try { basalt.artifact.parse_pack(bad.view_of(), 0, mut sections, mut tensors, mut metadata) }
+    assert result is .Err(basalt.core.EngineError.Malformed { .. })
+}
+
+test "scheduler grid plans never exceed end" {
+    assert basalt.engine.next_grid_end(5, 7, 4) <= 7
+}

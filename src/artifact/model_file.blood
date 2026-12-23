@@ -16,7 +16,7 @@ pub struct Tensor {
     pub bytes: u64
 }
 pub struct Metadata { pub key: str, pub value: MetadataValue }
-pub enum MetadataValue { String(str), Signed(i64), Unsigned(u64), Array { element_type: u32, count: u64, bytes: Vec<u8> }, Other { tag: u32, bytes: Vec<u8> } }
+pub enum MetadataValue { String(str), Signed(i64), Unsigned(u64), Array { element_type: u32, count: u64, bytes: Vec<u8> }, Other { tag: u32, bytes: Vec<u8> }, Json(str) }
 pub struct Section { pub name: str, pub offset: u64, pub bytes: u64, pub shard: u64 }
 
 pub fn tensor(file: ModelFile, name: str) -> Tensor fails { basalt.core.EngineError } {
@@ -42,6 +42,16 @@ pub fn metadata_i64(file: ModelFile, key: str) -> Option<i64> {
                 .Unsigned(n) if n <= 9223372036854775807u64 => .Some(n.to_i64()),
                 _ => .None
             }
+        }
+    }
+    .None
+}
+/// Pack metadata arrays retain their original JSON for typed callers.
+pub fn metadata_json(file: ModelFile, key: str) -> Option<str> {
+    for kv in file.metadata {
+        if kv.key == key {
+            if kv.value is .Json(text) { return .Some(text.clone()) }
+            return .None
         }
     }
     .None

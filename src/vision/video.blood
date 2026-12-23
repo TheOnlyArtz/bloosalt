@@ -22,7 +22,7 @@ pub fn sample_indices(total: u64, src_fps: f64, opts: VideoOptions) -> Vec<u64> 
     if total == 0 || opts.fps <= 0.0 || opts.max_frames == 0 { return indices }
     let rate = if src_fps > 0.0 { src_fps } else { 24.0 }
     let requested = (total.to_f64() / rate * opts.fps).to_u64()
-    let n = std.u64.min(total, std.u64.min(opts.max_frames, std.u64.max(opts.min_frames, requested)))
+    let n = std.num.min<u64>(total, std.num.min<u64>(opts.max_frames, std.num.max<u64>(opts.min_frames, requested)))
     for i in 0..n {
         if n == 1 { indices.push(0) }
         else if i + 1 == n { indices.push(total - 1) }
@@ -36,7 +36,7 @@ pub fn group_times(indices: [u64], src_fps: f64) -> Vec<f64> {
     let rate = if src_fps > 0.0 { src_fps } else { 24.0 }
     for i in 0..(indices.len() + 1) / 2 {
         let a = indices[2 * i].to_f64() / rate
-        let b = indices[std.u64.min(2 * i + 1, indices.len() - 1)].to_f64() / rate
+        let b = indices[std.num.min<u64>(2 * i + 1, indices.len() - 1)].to_f64() / rate
         times.push((a + b) / 2.0)
     }
     times
@@ -60,17 +60,17 @@ pub fn fit_video(frames: u64, w: u64, h: u64, opts: VideoOptions) -> Size {
     let hb = nearest_even(hh / 32.0) * f
     if (t * wb * hb).to_f64() > limit {
         let beta = (volume / limit).sqrt()
-        wb = std.u64.max(f, (ww / beta / 32.0).floor().to_u64() * f)
-        hb = std.u64.max(f, (hh / beta / 32.0).floor().to_u64() * f)
+        wb = std.num.max<u64>(f, (ww / beta / 32.0).floor().to_u64() * f)
+        hb = std.num.max<u64>(f, (hh / beta / 32.0).floor().to_u64() * f)
     } else if t * wb * hb < opts.min_volume {
         let beta = (opts.min_volume.to_f64() / volume).sqrt()
-        wb = std.u64.max(f, (ww * beta / 32.0).ceil().to_u64() * f)
-        hb = std.u64.max(f, (hh * beta / 32.0).ceil().to_u64() * f)
+        wb = std.num.max<u64>(f, (ww * beta / 32.0).ceil().to_u64() * f)
+        hb = std.num.max<u64>(f, (hh * beta / 32.0).ceil().to_u64() * f)
     }
     while wb / f * (hb / f) > opts.group_tokens {
         let beta = (wb.to_f64() * hb.to_f64() / (opts.group_tokens * f * f).to_f64()).sqrt()
-        let w2 = std.u64.max(f, (wb.to_f64() / beta / 32.0).floor().to_u64() * f)
-        let h2 = std.u64.max(f, (hb.to_f64() / beta / 32.0).floor().to_u64() * f)
+        let w2 = std.num.max<u64>(f, (wb.to_f64() / beta / 32.0).floor().to_u64() * f)
+        let h2 = std.num.max<u64>(f, (hb.to_f64() / beta / 32.0).floor().to_u64() * f)
         if w2 == wb && h2 == hb {
             if hb > wb { hb -= f } else { wb -= f }
         } else {
@@ -96,7 +96,7 @@ pub fn patchify_video(frames: [u8], n: u64, canvas: Size, g: Geometry) -> Vec<f3
                     for dx in 0..m {
                         for c in 0..3 {
                             for t in 0..2 {
-                                let frame = std.u64.min(2 * group + t, n - 1)
+                                let frame = std.num.min<u64>(2 * group + t, n - 1)
                                 for y in 0..p {
                                     for x in 0..p {
                                         let px = ((yb * m + dy) * p + y) * canvas.w + (xb * m + dx) * p + x
