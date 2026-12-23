@@ -1,0 +1,7 @@
+# Hy4-flash / Inkling 2 Mini rewrite status
+
+Implemented pure CPU planning primitives in `src/models/hy4flash/context.blood` (MLA row, pooled-key and context/admission accounting) and `src/models/inkling2/{visits,walk}.blood` (48-visit geometry, independent per-pass slots, 8 full / 40 sliding visits, prelude restart and message bank buffer plan). Sibling tests cover source geometry and loop-bank invariants. These files do not claim to implement full inference.
+
+**Blocking integration gap:** mandatory `Model`/`Session`, `load`, decode/prefill, draft, persistence, GPU expert tier and vision APIs are not yet implemented. Do not dispatch either family until real forwards and sessions exist; returning `.Ok` or `.NotImplemented` here would violate the contract. Basalt sources require packed expert tensors, 3D latent MLA, Engram hashes and file-backed reads, hyper-connections and indexed attention (Hy4); plus convolutional per-visit KV, message controllers, block residual mixing, DSpark/DFlash2 and two-cache modes (Inkling). CPU kernel and artifact tensor APIs need stable ownership signatures before these can be connected. Blood unavailable, so tests have not run.
+
+`src/models/hy4flash/engram.blood` additionally ports the CPU n-gram row lookup and finite E4M3 decoding; overflow in the hash is intentional 64-bit wrapping. An image/invalid token still computes padded row IDs but masks their contribution.

@@ -1,0 +1,61 @@
+namespace basalt.models.hy4flash
+
+pub struct EngramTable {
+    pub n_gram: i32, pub n_head: i32, pub pad_token_id: i32,
+    pub multipliers: Vec<u64>, pub primes: Vec<u64>, pub offsets: Vec<u64>,
+    pub token_map: Vec<i32>
+}
+pub struct EngramIds { pub rows: Vec<u32>, pub valid: bool }
+
+priv fn mapped(table: EngramTable, token: i32) -> i64 {
+    if token < 0 || token.to_u64() >= table.token_map.len() { -1 } else { table.token_map[token.to_u64()].to_i64() }
+}
+
+@overflow(wrap)
+priv fn fold_hash(previous: u64, token: u64, multiplier: u64) -> u64 {
+    previous ^ (token * multiplier)
+}
+
+/// The file table is indexed by module, n-gram order, then hash head.
+pub fn engram_ids(table: EngramTable, module: u64, token: i32, prev1: i32, prev2: i32, position: i64, embedding: bool) -> EngramIds fails { basalt.core.EngineError } {
+    if table.n_gram < 2 || table.n_gram > 3 || table.n_head <= 0 {
+        fail basalt.core.EngineError.Malformed { area: "engram", message: "invalid n-gram or head count" }
+    }
+    let ng = table.n_gram.to_u64()
+    let nh = table.n_head.to_u64()
+    let cols = (ng - 1) * nh
+    if module >= table.multipliers.len() / ng || module >= table.primes.len() / cols || module >= table.offsets.len() / cols {
+        fail basalt.core.EngineError.Malformed { area: "engram", message: "missing module hash constants" }
+    }
+    let pad = mapped(table, table.pad_token_id)
+    let pad_code: u64 = if pad < 0 { 0 } else { pad.to_u64() }
+    let current = if embedding { -1 } else { mapped(table, token) }
+    let first = if current < 0 { pad_code } else { current.to_u64() }
+    let base = module * ng
+    let offset = module * cols
+    let rows: Vec<u32> = []
+    let rolling = fold_hash(0, first, table.multipliers[base])
+    for order in 1..ng {
+        let previous = if order == 1 { prev1 } else { prev2 }
+        let code = if position < order.to_i64() { -1 } else { mapped(table, previous) }
+        let word = if code < 0 { pad_code } else { code.to_u64() }
+        rolling = fold_hash(rolling, word, table.multipliers[base + order])
+        for head in 0..nh {
+            let col = offset + (order - 1) * nh + head
+            let prime = table.primes[col]
+            let row = if prime == 0 { table.offsets[col] } else { rolling % prime + table.offsets[col] }
+            if row > 4294967295 { fail basalt.core.EngineError.Malformed { area: "engram", message: "hash row exceeds u32" } }
+            rows.push(row.to_u32())
+        }
+    }
+    EngramIds { rows, valid: current >= 0 }
+}
+
+/// Finite E4M3 FN code (the all-ones exponent with mantissa seven is NaN).
+pub fn e4m3_to_f32(code: u8) -> f32 {
+    let exponent = ((code >> 3) & 15).to_i32()
+    let mantissa = (code & 7).to_f32()
+    if exponent == 15 && mantissa == 7.0 { return std.f32.NAN }
+    let magnitude = if exponent == 0 { mantissa / 512.0 } else { (1.0 + mantissa / 8.0) * (2.0f32).pow((exponent - 7).to_f32()) }
+    if code & 128 != 0 { -magnitude } else { magnitude }
+}

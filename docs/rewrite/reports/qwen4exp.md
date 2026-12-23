@@ -1,0 +1,9 @@
+# Qwen4-Exp / Flash-Next handoff
+
+Implemented `geometry.blood` (three original compiled shapes and validation), `reference.blood` (GGML-order projection, RMS, expert SwiGLU, top-k router, four-cell index selection, exact native-GDN state update and online-softmax sparse attention), and sibling numerical tests. No Blood compiler is installed; these were not executed.
+
+## Blocking integration gap
+
+This is **not** a complete model-family implementation. `basalt.models.qwen4exp.Model`, `Session`, and all mandatory adapter functions are absent; dispatch cannot link this architecture yet. In particular, a real forward path still needs: pack/GGUF-specific native int8/FP8 weight copies and expert tensor materialization; PLE n-gram lookups, mHC read/write, convolutional GDN preprocessing, RoPE and QSA indexer projections, KV/cell serialization, expert cache placement, MTP/DFlash2, batching and vision. Returning fake successful results or inventing data where these are missing would violate the contract. Artifact `ModelFile` currently provides tensor bytes but not the weight-store/side-scale API and model-specific expert pack decoding necessary to construct these paths. Integrator must not wire this family into runnable dispatch until those implementations exist.
+
+The reference `delta_step` takes log decay in `alpha`, exponentiates it, and stores state in `[key_channel][value_head][value_channel]`, matching `native_gdn.cu`; `sparse_cells` takes already-computed per-cell block scores. A production QSA indexer must compute and pool its own keys before passing scores. The reference shape `Moe` defaults to 40 layers and 256 experts as illustrative values; only the six widths are compiled constants; actual layer/expert counts must come from metadata. Tests use tiny tensors, not whole-model fixtures.

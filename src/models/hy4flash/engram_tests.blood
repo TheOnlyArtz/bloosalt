@@ -1,0 +1,14 @@
+namespace basalt.models.hy4flash
+
+test "Hy4 Engram two-gram rows hash the current token and padded predecessor" {
+    let t = EngramTable { n_gram: 2, n_head: 1, pad_token_id: 0, multipliers: [3, 5], primes: [11], offsets: [20], token_map: [7, 9] }
+    let ids = engram_ids(t, 0, 1, -1, -1, 0, false)?
+    assert ids.valid && ids.rows[0] == 21
+}
+test "Hy4 Engram image embeddings mask their table contribution" {
+    let t = EngramTable { n_gram: 2, n_head: 1, pad_token_id: 0, multipliers: [3, 5], primes: [11], offsets: [20], token_map: [7, 9] }
+    assert !engram_ids(t, 0, 1, 0, 0, 1, true)?.valid
+}
+test "Hy4 Engram E4M3 interprets normal and subnormal codes" {
+    assert e4m3_to_f32(0x38) == 1.0 && e4m3_to_f32(0x01) == 1.0 / 512.0
+}

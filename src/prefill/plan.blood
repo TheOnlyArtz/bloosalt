@@ -1,0 +1,76 @@
+namespace basalt.prefill
+
+/// DeepSeek-V4.1 forward workspace geometry (bytes rather than float units).
+@derive(Copy)
+pub struct Dims {
+    pub n_embd: u64
+    pub n_used: u64
+    pub n_expert: u64
+    pub n_ff_exp: u64
+    pub hc_coef: u64
+    pub hc_splits: u64
+    pub engram_cols: u64
+    pub expert_blob_bytes: u64
+    pub engram_row_bytes: u64
+    pub attn_fixed_bytes: u64
+    pub attn_token_bytes: u64
+}
+
+pub fn per_token_bytes(d: Dims) -> u64 {
+    let n = d.n_embd
+    4 * (11 * n + d.hc_coef * 3 + d.n_expert + 16 + d.engram_cols + d.n_used * (n + 2) + d.hc_splits * (d.hc_coef + 1)) + n * 36 / 32 + d.attn_token_bytes + d.engram_row_bytes
+}
+
+pub fn stage_rows(used: u64, chunk: u64) -> u64 {
+    let rows = chunk * used
+    let least = 1024 * used
+    if rows < least { least } else if rows > 16384 { 16384 } else { rows }
+}
+
+pub fn fixed_bytes(d: Dims, chunk: u64) -> u64 {
+    let r = stage_rows(d.n_used, chunk)
+    let q8 = d.n_embd * r * 36 / 32 + d.n_ff_exp * r * 36 / 32
+    q8 + r * d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * 32 + r * 4) + d.attn_fixed_bytes
+}
+
+pub fn chunk_bytes(d: Dims, chunk: u64, tokens: u64) -> u64 {
+    let pairs = (if chunk < tokens { chunk } else { tokens }) * d.n_used
+    let ahead = if pairs >= 50000 { 6 * d.expert_blob_bytes * 32 } else { 0 }
+    fixed_bytes(d, chunk) + per_token_bytes(d) * chunk + ahead
+}
+
+/// Halves the candidate chunk until it fits, following Basalt's skip-when-half-holds-prompt rule.
+pub fn plan_chunk(d: Dims, free_bytes: u64, margin: u64, tokens: u64, max_chunk: u64, min_chunk: u64) -> u64 fails { basalt.core.EngineError } {
+    if min_chunk == 0 || max_chunk < min_chunk || margin > free_bytes { fail basalt.core.EngineError.InvalidConfig { field: "prefill chunk", message: "invalid limits or margin" } }
+    let candidate = max_chunk
+    while candidate >= min_chunk {
+        if candidate / 2 < tokens || candidate / 2 < min_chunk {
+            let required = chunk_bytes(d, candidate, tokens)
+            if required <= free_bytes - margin { return candidate }
+        }
+        candidate /= 2
+    }
+    fail basalt.core.EngineError.Refused { message: "not enough free device memory to read prompt" }
+}
+
+pub fn far_below(stop: i64, layers: i64, skip_layer: i64, window: i64) -> i64 { stop - (layers - skip_layer) * (window - 1) - window }
+pub fn whole_from(stop: i64, window: i64) -> i64 { if stop > window { stop - window } else { 0 } }
+pub fn may_save(pos: i64, whole: i64) -> bool { pos >= whole }
+pub fn may_resume(pos: i64, held: i64, whole: i64) -> bool { pos == 0 || pos >= held || pos >= whole }
+
+/// Partition contiguous routed experts at explicit group boundaries or stage capacity.
+@derive(Copy)
+pub struct ExpertRun { pub first: u64, pub end: u64 }
+pub fn cut_groups(new_group: [bool], max_per_group: u64) -> Vec<ExpertRun> fails { basalt.core.EngineError } {
+    if max_per_group == 0 { fail basalt.core.EngineError.InvalidConfig { field: "stage experts", message: "zero capacity" } }
+    let runs: Vec<ExpertRun> = []
+    let begin: u64 = 0
+    for i in 0..new_group.len() {
+        if i > begin && (new_group[i] || i - begin >= max_per_group) {
+            runs.push(ExpertRun { first: begin, end: i })
+            begin = i
+        }
+    }
+    if begin < new_group.len() { runs.push(ExpertRun { first: begin, end: new_group.len() }) }
+    runs
+}

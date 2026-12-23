@@ -1,0 +1,98 @@
+namespace basalt.models.deepseek41
+
+/// Source layers are also the only owners of compressed KV. A split must begin on a source.
+pub fn kv_source(layer: i32) -> i32 {
+    let source: i32 = -1
+    for cut in [2, 8, 14, 20] {
+        if cut <= layer { source = cut }
+    }
+    source
+}
+
+pub fn index_source(layer: i32) -> i32 {
+    let source: i32 = -1
+    for cut in [2, 8, 14, 20, 24, 28, 32, 36] {
+        if cut <= layer { source = cut }
+    }
+    source
+}
+
+/// The index is full until layer 20, level one at layer 20 and level two above it.
+pub fn index_mode(layer: i32) -> i32 {
+    if layer < 20 { 0 } else if layer == 20 { 1 } else { 2 }
+}
+
+pub fn cache_rows(positions: i64, ratio: i32) -> u64 fails { basalt.core.EngineError } {
+    if positions < 0 || ratio <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "attention.compress_ratios", message: "positive ratio and nonnegative position required" }
+    }
+    positions.to_u64() / ratio.to_u64() + 1
+}
+
+/// Exact FP8/F16 row lengths are those of attn_index.hpp, not the 920 B/token aggregate.
+pub fn context_bytes(positions: i64, ratios: [i32], latent_bytes: u64, index_bytes: u64) -> u64 fails { basalt.core.EngineError } {
+    if positions < 0 { fail basalt.core.EngineError.InvalidConfig { field: "max-context", message: "negative context" } }
+    let total: u64 = 0
+    if latent_bytes > std.u64.MAX - index_bytes { fail basalt.core.EngineError.Overflow { operation: "DeepSeek row size" } }
+    let row_bytes = latent_bytes + index_bytes
+    for ratio in ratios {
+        if ratio > 0 {
+            let rows = cache_rows(positions, ratio)?
+            if row_bytes != 0 && rows > (std.u64.MAX - total) / row_bytes {
+                fail basalt.core.EngineError.Overflow { operation: "DeepSeek compressed cache" }
+            }
+            total += rows * row_bytes
+        } else if ratio < 0 {
+            fail basalt.core.EngineError.InvalidConfig { field: "attention.compress_ratios", message: "negative compression ratio" }
+        }
+    }
+    let pos = positions.to_u64()
+    if pos > (std.u64.MAX - 1) / 72 || total > std.u64.MAX - (pos + 1) * 72 {
+        fail basalt.core.EngineError.Overflow { operation: "DeepSeek indexer workspace" }
+    }
+    total + (pos + 1) * 72
+}
+
+/// Stable top-K indexer: equal scores choose the earlier key, and NaNs cannot enter the heap.
+pub fn top_keys(scores: [f32], limit: u64) -> Vec<u64> fails { basalt.core.EngineError } {
+    if limit > scores.len() { fail basalt.core.EngineError.InvalidConfig { field: "attention.indexer.top_k", message: "top-K exceeds keys" } }
+    let chosen: Vec<u64> = []
+    for rank in 0..limit {
+        let best: u64 = scores.len()
+        for i in 0..scores.len() {
+            if scores[i].is_nan() { fail basalt.core.EngineError.Malformed { area: "DSA", message: "non-finite index score" } }
+            let used = false
+            for j in chosen { if j == i { used = true } }
+            if !used && (best == scores.len() || scores[i] > scores[best]) { best = i }
+        }
+        chosen.push(best)
+    }
+    chosen
+}
+
+/// Numerically stable causal sparse attention over selected key positions (row-major keys/values).
+pub fn sparse_attention(query: [f32], keys: [f32], values: [f32], key_dim: u64, value_dim: u64, positions: [u64], scale: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if key_dim == 0 || value_dim == 0 || query.len() != key_dim || keys.len() % key_dim != 0 || values.len() % value_dim != 0 || keys.len() / key_dim != values.len() / value_dim {
+        fail basalt.core.EngineError.Malformed { area: "DSA", message: "incompatible attention row dimensions" }
+    }
+    let scores: Vec<f32> = []
+    let maximum = -std.f32.INFINITY
+    for pos in positions {
+        if pos >= keys.len() / key_dim { fail basalt.core.EngineError.Malformed { area: "DSA", message: "key index outside cache" } }
+        let dot: f32 = 0.0
+        for c in 0..key_dim { dot += query[c] * keys[pos * key_dim + c] }
+        let score = dot * scale
+        scores.push(score)
+        if score > maximum { maximum = score }
+    }
+    let out: Vec<f32> = []
+    for c in 0..value_dim { out.push(0.0) }
+    if positions.len() == 0 { return out }
+    let denom: f32 = 0.0
+    for score in scores { denom += std.f32.exp(score - maximum) }
+    for i in 0..positions.len() {
+        let weight = std.f32.exp(scores[i] - maximum) / denom
+        for c in 0..value_dim { out[c] += weight * values[positions[i] * value_dim + c] }
+    }
+    out
+}

@@ -1,0 +1,17 @@
+namespace basalt.core
+
+/// Shared mapped-byte admission budget. Refusal does not modify the count.
+pub struct KvPool { pub budget: u64, pub taken: u64 }
+
+pub fn KvPool.new(budget: u64) -> KvPool { KvPool { budget, taken: 0 } }
+pub fn KvPool.free(pool: KvPool) -> u64 {
+    if pool.taken < pool.budget { pool.budget - pool.taken } else { 0 }
+}
+pub fn KvPool.take(mut pool: KvPool, bytes: u64) -> bool {
+    if bytes > pool.free() { return false }
+    pool.taken += bytes
+    true
+}
+pub fn KvPool.give(mut pool: KvPool, bytes: u64) {
+    pool.taken -= if bytes < pool.taken { bytes } else { pool.taken }
+}

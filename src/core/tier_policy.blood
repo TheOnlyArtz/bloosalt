@@ -1,0 +1,64 @@
+namespace basalt.core
+
+/// Basalt's homes: main-card homes, second-card homes, pinned RAM and pack file.
+@derive(Copy, Eq)
+pub struct TierHomes { pub main: i32, pub peer: i32, pub ram: i32, pub file: i32 }
+
+pub fn plan_homes(n_expert: i32, main_slots: i32, peer_slots: i32, ram_slots: i32, ram_cap: i32) -> TierHomes {
+    let peer = if peer_slots < n_expert { peer_slots } else { n_expert }
+    let left = n_expert - peer
+    let homed = if main_slots < left { main_slots } else { left }
+    let roomy = if ram_cap < 0 { ram_slots >= left } else { ram_cap >= left + homed }
+    let main = if roomy { 0 } else { homed }
+    let rest = left - main
+    let ram = if ram_slots < rest { ram_slots } else { rest }
+    TierHomes { main, peer, ram, file: rest - ram }
+}
+
+pub fn place_of_rank(h: TierHomes, copies: i32, rank: i32) -> ExpertHome {
+    if rank < h.main { return .Vram }
+    let lead = if h.main > 0 { 0 } else if copies < h.ram { copies } else { h.ram }
+    if rank - h.main < lead { return .Ram }
+    if rank - h.main - lead < h.peer { return .Peer }
+    if rank < h.main + h.peer + h.ram { .Ram } else { .File }
+}
+
+pub fn count_use(uses: u16, threshold: u16) -> (u16, bool) {
+    if threshold <= 1 || uses >= threshold - 1 { (0, true) } else { (uses + 1, false) }
+}
+
+pub fn repeat_miss(last: u64, token: u64, window: u64) -> bool {
+    last != 0 && token + 1 >= last && token + 1 - last <= window
+}
+
+pub fn yields_before(looks_a: u16, stamp_a: u64, looks_b: u16, stamp_b: u64) -> bool {
+    if looks_a != looks_b { looks_a < looks_b } else { stamp_a < stamp_b }
+}
+
+pub fn bus_count(pinned: i32, file: i32) -> i32 {
+    let misses = pinned + file
+    let half = (misses + 1) / 2
+    let cpu = if half > file { half } else { file }
+    let bus = misses - cpu
+    if bus < 0 { 0 } else if bus > pinned { pinned } else { bus }
+}
+
+pub fn adaptive_bus_count(pinned: i32, file: i32, share: f32) -> i32 {
+    let s = if share < 0.15 { 0.15 } else if share > 0.75 { 0.75 } else { share }
+    let misses = pinned + file
+    let initial = (misses.to_f32() * s).to_i32()
+    let wanted = if initial == 0 && pinned > 0 && misses >= 2 { 1 } else { initial }
+    let cpu = if misses - wanted > file { misses - wanted } else { file }
+    let bus = misses - cpu
+    if bus < 0 { 0 } else if bus > pinned { pinned } else { bus }
+}
+
+pub fn split_ram_share(whole: u64, layers: u64, total: u64) -> u64 {
+    if layers == 0 || total <= layers { whole } else { (whole / total) * layers + (whole % total) * layers / total }
+}
+
+pub fn slots_beside(free_bytes: u64, keep: u64, one_each: u64, most: i64) -> i64 {
+    if free_bytes <= keep || one_each == 0 || most <= 0 { return 0 }
+    let fit = (free_bytes - keep) / one_each
+    if fit < most.to_u64() { fit.to_i64() } else { most }
+}

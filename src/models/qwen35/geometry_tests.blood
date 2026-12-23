@@ -1,0 +1,61 @@
+namespace basalt.models.qwen35
+
+test "three recurrent layers precede every attention layer" {
+    assert basalt.models.qwen35.layer_kind(0, 4) == .Gdn
+    assert basalt.models.qwen35.layer_kind(1, 4) == .Gdn
+    assert basalt.models.qwen35.layer_kind(2, 4) == .Gdn
+    assert basalt.models.qwen35.layer_kind(3, 4) == .Attention
+    assert basalt.models.qwen35.layer_kind(7, 4) == .Attention
+}
+
+test "interleaved M-RoPE selects the height and width axes" {
+    let axes = basalt.models.qwen35.rope_axes(12, 2, 2, 2)?
+    assert axes.len() == 6
+    assert axes[0] == 0
+    assert axes[1] == 1
+    assert axes[2] == 2
+    assert axes[3] == 0
+    assert axes[4] == 1
+    assert axes[5] == 2
+}
+
+test "invalid M-RoPE partition fails instead of indexing missing sections" {
+    let result = basalt.models.qwen35.rope_axes(12, 2, 2, 1)
+    assert result is .Err(_)
+}
+
+test "Q8, plane NVFP4 and FP8 head have distinct alignment and scale contracts" {
+    basalt.models.qwen35.validate_linear("blk.0.ffn_gate", basalt.core.DType.Q8_0, 256, 256, 0)?
+    basalt.models.qwen35.validate_linear("blk.0.ffn_gate", basalt.core.DType.NVFP4_PLANES, 256, 256, 1)?
+    basalt.models.qwen35.validate_linear("output", basalt.core.DType.F8_E4M3, 512, 256, 512)?
+    assert basalt.models.qwen35.validate_linear("output", basalt.core.DType.F8_E4M3, 512, 255, 512) is .Err(_)
+    assert basalt.models.qwen35.validate_linear("output", basalt.core.DType.NVFP4, 512, 256, 1) is .Err(_)
+}
+
+test "tiny geometry can validate without a production layer count" {
+    let g = basalt.models.qwen35.Geometry {
+        arch: "qwen35moe", layers: 4, hidden: 256, feed_forward: 256,
+        experts: 4, selected: 2, expert_width: 64,
+        heads: 2, kv_heads: 1, head_width: 256, rotary_width: 12,
+        context: 1024, gdn_state: 16, gdn_k_heads: 2, gdn_v_heads: 2,
+        convolution: 4, interval: 4,
+        kinds: [.Gdn, .Gdn, .Gdn, .Attention],
+        rope_axes: [0, 1, 2, 0, 1, 2]
+    }
+    basalt.models.qwen35.validate(g.clone())?
+    let gdn = basalt.models.qwen35.layer_linears(g.clone(), 0)?
+    assert gdn.len() == 6
+    assert gdn[0].name == "blk.0.attn_qkv"
+    assert gdn[0].rows == 96
+    assert gdn[1].name == "blk.0.attn_gate"
+    assert gdn[2].name == "blk.0.ssm_out"
+    assert gdn[3].name == "blk.0.ffn_gate_shexp"
+    let attention = basalt.models.qwen35.layer_linears(g.clone(), 3)?
+    assert attention.len() == 7
+    assert attention[0].name == "blk.3.attn_q"
+    assert attention[0].rows == 1024
+    assert attention[1].name == "blk.3.attn_k"
+    let auxiliary = basalt.models.qwen35.layer_auxiliary(g, 3)?
+    assert auxiliary.len() == 6
+    assert auxiliary[4] == "blk.3.ffn_gate_inp.weight"
+}

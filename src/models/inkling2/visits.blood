@@ -1,0 +1,46 @@
+namespace basalt.models.inkling2
+
+@derive(Copy, Eq)
+pub struct Visit { pub layer: i32, pub pass: i32, pub slot: i32 }
+
+/// The first pass reuses physical-layer cache slots. Each subsequent pass has an independent KV and convolution slot.
+pub fn loop_visits(layers: i32, start: i32, end: i32, passes: i32) -> Vec<Visit> fails { basalt.core.EngineError } {
+    if layers <= 0 || start < 0 || end <= start || end > layers || passes <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "loop", message: "invalid Inkling loop bounds or pass count" }
+    }
+    let core = end - start
+    let extra = (passes - 1).checked_mul(core) ?? fail basalt.core.EngineError.Overflow { operation: "Inkling visit count" }
+    let total = layers.checked_add(extra) ?? fail basalt.core.EngineError.Overflow { operation: "Inkling visit count" }
+    let visits: Vec<Visit> = []
+    for l in 0..start { visits.push(Visit { layer: l, pass: 0, slot: l }) }
+    for p in 0..passes {
+        for l in start..end {
+            let slot = if p == 0 { l } else { layers + (p - 1) * core + l - start }
+            visits.push(Visit { layer: l, pass: p, slot })
+        }
+    }
+    for l in end..layers { visits.push(Visit { layer: l, pass: 0, slot: l }) }
+    if visits.len() != total.to_u64() { fail basalt.core.EngineError.Internal { message: "Inkling visit construction lost a layer" } }
+    visits
+}
+
+pub fn full_attention(layer: i32) -> bool { layer >= 0 && layer < 24 && layer % 6 == 5 }
+
+/// A full visit holds every position; the other visits hold only the sliding window.
+pub fn visit_cells(full: bool, positions: u64, window: u64) -> u64 {
+    if full || positions < window { positions } else { window }
+}
+
+/// 8 full visits (layers 11 and 17 in each core pass, plus 5 and 23), 40 window visits.
+pub fn total_cache_cells(positions: u64, window: u64) -> u64 fails { basalt.core.EngineError } {
+    let full = positions.checked_mul(8) ?? fail basalt.core.EngineError.Overflow { operation: "Inkling full visits" }
+    let rings = visit_cells(false, positions, window).checked_mul(40) ?? fail basalt.core.EngineError.Overflow { operation: "Inkling window visits" }
+    full.checked_add(rings) ?? fail basalt.core.EngineError.Overflow { operation: "Inkling cache cells" }
+}
+
+/// Each visit has its own history. A new sequence must reset every slot, not only the 24 physical layers.
+pub fn reset_slots(visits: [Visit]) -> Vec<bool> {
+    let reset: Vec<bool> = []
+    for _ in visits { reset.push(true) }
+    reset
+}

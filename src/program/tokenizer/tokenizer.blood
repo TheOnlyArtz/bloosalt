@@ -1,0 +1,223 @@
+namespace basalt.tokenizer
+
+/// Raw bytes are deliberately separate from UTF-8 display strings: BPE tokens can split a code point.
+pub struct Tokenizer {
+    pub raw: Vec<Vec<u8>>,
+    pub kinds: Vec<i32>,
+    pub merges: Vec<Merge>,
+    pub byte_ids: Vec<i32>,
+    pub pre: str,
+    pub ignore_merges: bool,
+    pub sentencepiece: bool
+}
+pub struct Merge { pub left: i32, pub right: i32, pub result: i32, pub rank: u64 }
+pub struct Segment { pub text: str, pub allow_special: bool }
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+/// Reverse the GPT-2 byte alphabet (printable bytes themselves, 68 other bytes at U+0100..U+0143).
+pub fn unspell(key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let s: [u8] = key
+    let i: u64 = 0
+    while i < s.len() {
+        let cp: u32 = s[i].to_u32()
+        let width: u64 = if cp < 128 { 1 } else if cp < 224 { 2 } else if cp < 240 { 3 } else { 4 }
+        if i + width > s.len() { break }
+        if width == 1 { out.push(s[i]); i += 1; continue }
+        let code: u32 = if width == 2 { ((cp & 31) << 6) | (s[i + 1].to_u32() & 63) } else if width == 3 { ((cp & 15) << 12) | ((s[i + 1].to_u32() & 63) << 6) | (s[i + 2].to_u32() & 63) } else { ((cp & 7) << 18) | ((s[i + 1].to_u32() & 63) << 12) | ((s[i + 2].to_u32() & 63) << 6) | (s[i + 3].to_u32() & 63) }
+        if code >= 256 && code < 324 {
+            let count: u32 = 0
+            let b: u32 = 0
+            while b < 256 {
+                if !((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+                    if count == code - 256 { out.push(b.to_u8()); break }
+                    count += 1
+                }
+                b += 1
+            }
+        } else { for j in i..i + width { out.push(s[j]) } }
+        i += width
+    }
+    out
+}
+
+priv fn find_id(t: Tokenizer, raw: [u8]) -> i32 {
+    for i in 0..t.raw.len() {
+        if std.slice.eq(t.raw[i], raw) { return i.to_i32() }
+    }
+    -1
+}
+
+/// Build a table in GGUF token-id order. Merge rank, never token id, determines merge priority.
+pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre: str, ignore_merges: bool, sentencepiece: bool) -> Tokenizer fails { basalt.core.EngineError } {
+    if tokens.len() == 0 || tokens.len() > 2147483647 { fail basalt.core.EngineError.Tokenizer { message: "invalid vocabulary size" } }
+    let raw: Vec<Vec<u8>> = []
+    let kinds: Vec<i32> = []
+    let byte_ids: Vec<i32> = []
+    for _ in 0..256 { byte_ids.push(-1) }
+    for i in 0..tokens.len() {
+        let ty = if i < types.len() { types[i] } else { 0 }
+        let bytes = if ty == 3 || ty == 4 { std.slice.to_vec(tokens[i].to_bytes()) } else { unspell(tokens[i]) }
+        if sentencepiece && ty == 6 {
+            let name: [u8] = tokens[i]
+            if name.len() != 6 || name[0] != '<' || name[1] != '0' || name[2] != 'x' || name[5] != '>' || hex_digit(name[3]) < 0 || hex_digit(name[4]) < 0 { fail basalt.core.EngineError.Tokenizer { message: "invalid byte fallback" } }
+            let value = (hex_digit(name[3]) * 16 + hex_digit(name[4])).to_u8()
+            raw.push([value])
+            byte_ids[value.to_u64()] = i.to_i32()
+        } else { raw.push(move bytes) }
+        kinds.push(ty)
+    }
+    let t = Tokenizer { raw, kinds, merges: [], byte_ids, pre: pre.to_owned(), ignore_merges, sentencepiece }
+    if !sentencepiece {
+        for b in 0..256 {
+            let one: Vec<u8> = [b.to_u8()]
+            t.byte_ids[b] = find_id(t, one)
+        }
+    }
+    for line in merge_lines {
+        let parts = std.text.split(line, " ")
+        if parts.len() != 2 { fail basalt.core.EngineError.Tokenizer { message: "merge is not a pair" } }
+        let l = unspell(parts[0])
+        let r = unspell(parts[1])
+        let left = find_id(t, l)
+        let right = find_id(t, r)
+        let joined = l.clone()
+        for b in r { joined.push(b) }
+        let result = find_id(t, joined)
+        if left < 0 || right < 0 || result < 0 { fail basalt.core.EngineError.Tokenizer { message: "merge references missing token" } }
+        t.merges.push(Merge { left, right, result, rank: t.merges.len() })
+    }
+    for b in t.byte_ids { if b < 0 { fail basalt.core.EngineError.Tokenizer { message: "missing byte token" } } }
+    t
+}
+
+priv fn merge_piece(t: Tokenizer, bytes: [u8], mut out: Vec<i32>) {
+    if bytes.len() == 0 { return }
+    if t.ignore_merges {
+        let id = find_id(t, bytes)
+        if id >= 0 && t.kinds[id.to_u64()] != 3 && t.kinds[id.to_u64()] != 4 { out.push(id); return }
+    }
+    let symbols: Vec<i32> = []
+    if t.sentencepiece {
+        let i: u64 = 0
+        while i < bytes.len() {
+            let n: u64 = if bytes[i] < 128 { 1 } else if bytes[i] < 224 { 2 } else if bytes[i] < 240 { 3 } else { 4 }
+            if i + n <= bytes.len() {
+                let ch = if n == 3 && bytes[i] == 226 && bytes[i + 1] == 150 && bytes[i + 2] == 129 { find_id(t, b" ") } else { find_id(t, bytes[i..i + n]) }
+                if ch >= 0 && t.kinds[ch.to_u64()] != 6 { symbols.push(ch); i += n; continue }
+            }
+            symbols.push(t.byte_ids[bytes[i].to_u64()])
+            i += 1
+        }
+    } else { for b in bytes { symbols.push(t.byte_ids[b.to_u64()]) } }
+    loop {
+        let best: u64 = t.merges.len()
+        let at: u64 = 0
+        if symbols.len() < 2 { break }
+        for i in 0..symbols.len() - 1 {
+            for j in 0..t.merges.len() {
+                if t.merges[j].left == symbols[i] && t.merges[j].right == symbols[i + 1] && j < best { best = j; at = i }
+            }
+        }
+        if best == t.merges.len() { break }
+        symbols[at] = t.merges[best].result
+        symbols.remove(at + 1)
+    }
+    for id in symbols { out.push(id) }
+}
+
+pub fn encode_segments(t: Tokenizer, segments: [Segment]) -> Vec<i32> fails { basalt.core.EngineError } {
+    let out: Vec<i32> = []
+    for segment in segments {
+        let text: [u8] = segment.text
+        let at: u64 = 0
+        let start: u64 = 0
+        while at < text.len() {
+            let hit: i32 = -1
+            let size: u64 = 0
+            if segment.allow_special {
+                for i in 0..t.raw.len() {
+                    if (t.kinds[i] == 3 || t.kinds[i] == 4) && t.raw[i].len() > size && t.raw[i].len() <= text.len() - at && std.slice.eq(t.raw[i], text[at..at + t.raw[i].len()]) { hit = i.to_i32(); size = t.raw[i].len() }
+                }
+            }
+            if hit >= 0 {
+                merge_piece(t, text[start..at], mut out)
+                out.push(hit)
+                at += size
+                start = at
+            } else { at += 1 }
+        }
+        merge_piece(t, text[start..], mut out)
+    }
+    out
+}
+
+pub fn encode(t: Tokenizer, text: str) -> Vec<i32> fails { basalt.core.EngineError } {
+    encode_segments(t, [Segment { text: text.to_owned(), allow_special: true }])?
+}
+
+pub fn token_bytes(t: Tokenizer, id: i32) -> Vec<u8> fails { basalt.core.EngineError } {
+    if id < 0 || id.to_u64() >= t.raw.len() { fail basalt.core.EngineError.Tokenizer { message: "token id outside vocabulary" } }
+    t.raw[id.to_u64()].clone()
+}
+
+pub fn decode_bytes(t: Tokenizer, ids: [i32]) -> Vec<u8> fails { basalt.core.EngineError } {
+    let out: Vec<u8> = []
+    for id in ids { for b in token_bytes(t, id)? { out.push(b) } }
+    out
+}
+
+pub fn decode(t: Tokenizer, ids: [i32]) -> str fails { basalt.core.EngineError } {
+    std.text.from_utf8_lossy(decode_bytes(t, ids)?)
+}
+
+/// Pack sections are relative to their shard; a missing table is an error, never a guessed vocabulary.
+priv fn section(file: basalt.artifact.ModelFile, name: str) -> str fails { basalt.core.EngineError } {
+    for s in file.sections {
+        if s.name == name {
+            if s.shard >= file.shards.len() { fail basalt.core.EngineError.Malformed { area: "tokenizer", message: "section shard outside pack" } }
+            let bytes = file.shards[s.shard]
+            if s.offset > bytes.len() || s.bytes > bytes.len() - s.offset { fail basalt.core.EngineError.Malformed { area: "tokenizer", message: "section outside shard" } }
+            return std.text.from_utf8_lossy(bytes[s.offset..s.offset + s.bytes])
+        }
+    }
+    fail basalt.core.EngineError.NotFound { resource: name.to_owned() }
+}
+
+pub fn load(file: basalt.artifact.ModelFile, spec: basalt.core.TokenizerSpec) -> Tokenizer fails { basalt.core.EngineError } {
+    let vocab = section(file, "tokenizer/vocab.json")?
+    let merges = section(file, "tokenizer/merges.txt")?
+    let cfg = section(file, "tokenizer/tokenizer.json")?
+    let options = try { std.json.Value.parse(cfg)? } catch { _ => fail basalt.core.EngineError.Tokenizer { message: "invalid tokenizer configuration" } }
+    let pre = if options.get_view("pre") is .Some(v) { v.as_str() ?? "qwen35" } else { "qwen35" }
+    let ignore = if options.get_view("ignore_merges") is .Some(v) { v.as_bool() ?? false } else { false }
+    let spm = pre == "sentencepiece" || pre == "gemma"
+    let entries = try { std.json.Value.parse(vocab)? } catch { _ => fail basalt.core.EngineError.Tokenizer { message: "invalid vocab.json" } }
+    if !entries.is_object() { fail basalt.core.EngineError.Tokenizer { message: "vocab.json is not an object" } }
+    let tokens: Vec<str> = []
+    for _ in 0..entries.len() { tokens.push("") }
+    let cursor = std.json.Cursor.new(vocab)
+    loop {
+        let field = try { cursor.next_field()? } catch { _ => fail basalt.core.EngineError.Tokenizer { message: "invalid vocabulary entry" } }
+        if field is .None { break }
+        let .Some(member) = field else { break }
+        let id = try { member.value.as_i64()? } catch { _ => fail basalt.core.EngineError.Tokenizer { message: "noninteger token id" } }
+        if id < 0 || id.to_u64() >= tokens.len() { fail basalt.core.EngineError.Tokenizer { message: "token id outside vocabulary" } }
+        tokens[id.to_u64()] = std.text.from_utf8_lossy(member.key_raw)
+    }
+    let types: Vec<i32> = []
+    let types_text = try { section(file, "tokenizer/token_type.json")? } catch { _ => "[]" }
+    let parsed = try { std.json.Value.parse(types_text)? } catch { _ => fail basalt.core.EngineError.Tokenizer { message: "invalid token types" } }
+    for i in 0..parsed.len() {
+        let v = parsed.at_view(i)
+        if v is .Some(entry) { types.push((entry.as_i64() ?? 0).to_i32()) }
+    }
+    let lines: Vec<str> = []
+    for line in std.text.split(merges, "\n") { if line.len() > 0 { lines.push(std.text.trim(line).to_owned()) } }
+    from_tables(move tokens, move lines, move types, pre, ignore, spm)?
+}

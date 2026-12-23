@@ -1,0 +1,105 @@
+namespace basalt.models.ernie55
+
+/// Packed cache row strides in include/basalt/models/ernie55/cache_layout.hpp.
+pub fn hca_row_bytes(fp8: bool) -> u64 { if fp8 { 608 } else { 1024 } }
+pub fn dsa_row_bytes(fp8: bool) -> u64 { if fp8 { 656 } else { 1152 } }
+pub fn index_row_bytes(fp8: bool) -> u64 { if fp8 { 68 } else { 256 } }
+
+pub fn cache_bytes(positions: u64, fp8: bool) -> u64 fails { basalt.core.EngineError } {
+    // 37 HCA layers: one compressed row per 128 positions, 6 DSA layers: one per position.
+    let compressed = positions / 128 + 1
+    let h = hca_row_bytes(fp8)
+    let d = dsa_row_bytes(fp8) + index_row_bytes(fp8)
+    if compressed > std.u64.MAX / (37 * h) || positions > (std.u64.MAX - compressed * (37 * h)) / (6 * d) {
+        fail basalt.core.EngineError.Overflow { operation: "ERNIE hybrid KV" }
+    }
+    compressed * 37 * h + positions * 6 * d
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 { 1.0 / (1.0 + std.f32.exp(-x)) }
+    else { let e = std.f32.exp(x); e / (1.0 + e) }
+}
+
+/// SiTU gate/up clamp then SiLU gate, as in ERNIE MXFP4 expert kernels.
+pub fn situ_glu(gate: f32, up: f32) -> f32 {
+    let g = if gate > 4.0 { 4.0 } else if gate < -4.0 { -4.0 } else { gate }
+    let u = if up > 25.0 { 25.0 } else if up < -25.0 { -25.0 } else { up }
+    g * sigmoid(g) * u
+}
+
+pub struct Route { pub ids: Vec<u64>, pub weights: Vec<f32> }
+
+/// Split-feature router, selection on (sigmoid(a)+sigmoid(b)+bias+resident prior),
+/// normalization on the unmodified scores, and per-expert scale after normalization.
+pub fn route(logits: [f32], bias: [f32], scales: [f32], resident: [bool], top_k: u64, renorm: bool, prior: f32) -> Route fails { basalt.core.EngineError } {
+    let n = bias.len()
+    if logits.len() != 2 * n || scales.len() != n || resident.len() != n || top_k > n || n == 0 {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 router", message: "invalid split-feature router dimensions" }
+    }
+    let scores: Vec<f32> = []
+    let select: Vec<f32> = []
+    for e in 0..n {
+        let score = sigmoid(logits[e]) + sigmoid(logits[n + e])
+        scores.push(score)
+        select.push(score + bias[e] + if prior > 0.0 && resident[e] { prior } else { 0.0 })
+    }
+    let ids: Vec<u64> = []
+    for rank in 0..top_k {
+        let best: u64 = n
+        for e in 0..n {
+            if select[e].is_nan() { fail basalt.core.EngineError.Malformed { area: "ernie55 router", message: "non-finite score" } }
+            let picked = false
+            for id in ids { if id == e { picked = true } }
+            if !picked && (best == n || select[e] > select[best]) { best = e }
+        }
+        ids.push(best)
+    }
+    let sum: f32 = 0.0
+    for id in ids { sum += scores[id] }
+    let denom = if sum > 1e-20 { sum } else { 1e-20 }
+    let weights: Vec<f32> = []
+    for id in ids {
+        let w = if renorm { scores[id] / denom } else { scores[id] }
+        weights.push(w * scales[id])
+    }
+    Route { ids, weights }
+}
+
+/// ERNIE mHC mixer coefficients: 4 pre, 4 post and row-major 4x4 Sinkhorn matrix.
+/// `mix` contains the 24 unscaled partial sums and `energy` is sum of squares of all input streams.
+pub fn mhc_coefficients(mix: [f32], energy: f32, flat: u64, scales: [f32], base: [f32], rms_eps: f32, hc_eps: f32, iterations: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if mix.len() != 24 || base.len() != 24 || scales.len() != 3 || flat == 0 || iterations == 0 || energy < 0.0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "hyper_connection", message: "invalid mHC coefficients or geometry" }
+    }
+    let rms = 1.0 / (std.f32.sqrt(energy / flat.to_f32()) + rms_eps)
+    let out: Vec<f32> = []
+    for i in 0..4 { out.push(sigmoid(mix[i] * rms * scales[0] + base[i]) + hc_eps) }
+    for i in 4..8 { out.push(2.0 * sigmoid(mix[i] * rms * scales[1] + base[i])) }
+    for i in 8..24 { out.push(mix[i] * rms * scales[2] + base[i]) }
+    for r in 0..4 {
+        let highest = -std.f32.INFINITY
+        for c in 0..4 { if out[8 + r * 4 + c] > highest { highest = out[8 + r * 4 + c] } }
+        let sum: f32 = 0.0
+        for c in 0..4 { let i = 8 + r * 4 + c; out[i] = std.f32.exp(out[i] - highest); sum += out[i] }
+        for c in 0..4 { let i = 8 + r * 4 + c; out[i] = out[i] / sum + hc_eps }
+    }
+    for c in 0..4 {
+        let sum: f32 = hc_eps
+        for r in 0..4 { sum += out[8 + r * 4 + c] }
+        for r in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+    }
+    for it in 1..iterations {
+        for r in 0..4 {
+            let sum: f32 = hc_eps
+            for c in 0..4 { sum += out[8 + r * 4 + c] }
+            for c in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+        }
+        for c in 0..4 {
+            let sum: f32 = hc_eps
+            for r in 0..4 { sum += out[8 + r * 4 + c] }
+            for r in 0..4 { let i = 8 + r * 4 + c; out[i] /= sum }
+        }
+    }
+    out
+}

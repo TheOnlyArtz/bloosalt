@@ -1,0 +1,23 @@
+namespace basalt.program.cli
+
+/// Commas and ASCII whitespace delimit tokens. Reject signs, overflowing IDs, empty lists
+/// and nonnumeric words, matching cli/tokens.cpp's from_chars behavior.
+pub fn parse_token_list(text: str) -> Vec<i32> fails { basalt.core.EngineError } {
+    let ids: Vec<i32> = []
+    let parts = std.text.split(text, ",")
+    for part in parts {
+        for word in std.text.split_whitespace(part) {
+            let n = try { std.num.parse_u64(word) } catch {
+                _ => fail basalt.core.EngineError.InvalidConfig { field: "--tokens", message: "invalid token id: expected an integer in [0, 2147483647]" }
+            }
+            if n > 2147483647 || word.starts_with("+") {
+                fail basalt.core.EngineError.InvalidConfig { field: "--tokens", message: "invalid token id: expected an integer in [0, 2147483647]" }
+            }
+            ids.push(n.to_i32())
+        }
+    }
+    if ids.len() == 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "--tokens", message: "token list was empty" }
+    }
+    ids
+}

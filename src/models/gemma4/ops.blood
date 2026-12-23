@@ -1,0 +1,91 @@
+namespace basalt.models.gemma4
+
+/// Gemma's post-projection softcap, preserving the sign of the logit.
+pub fn softcap(logit: f32, cap: f32) -> f32 {
+    cap * std.f32.tanh(logit / cap)
+}
+
+/// Unscaled, per-head attention: no 1/sqrt(head_dim) factor is applied.
+pub fn attention(q: [f32], keys: [f32], values: [f32], dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in 0..dim]
+    let count = keys.len() / dim
+    if dim == 0 || count == 0 { return out }
+    let scores: Vec<f32> = []
+    let peak = -std.f32.INFINITY
+    for t in 0..count {
+        let score = 0.0f32
+        for j in 0..dim { score += q[j] * keys[t * dim + j] }
+        scores.push(score)
+        if score > peak { peak = score }
+    }
+    let total = 0.0f32
+    for t in 0..count {
+        scores[t] = std.f32.exp(scores[t] - peak)
+        total += scores[t]
+    }
+    for t in 0..count {
+        let weight = scores[t] / total
+        for j in 0..dim { out[j] += weight * values[t * dim + j] }
+    }
+    out
+}
+
+/// The Gemma router selects largest logits before softmax, then renormalises the selected set.
+pub fn route(logits: [f32], k: u64) -> (Vec<u64>, Vec<f32>) {
+    let ids: Vec<u64> = []
+    let weights: Vec<f32> = []
+    let n = if k < logits.len() { k } else { logits.len() }
+    for _ in 0..n {
+        let best = .None
+        for j in 0..logits.len() {
+            let used = false
+            for selected in ids { if selected == j { used = true } }
+            if !used {
+                if best is .Some(prev) {
+                    if logits[j] > logits[prev] { best = .Some(j) }
+                } else { best = .Some(j) }
+            }
+        }
+        if best is .Some(j) { ids.push(j) }
+    }
+    if ids.len() == 0 { return (ids, weights) }
+    let maximum = logits[ids[0]]
+    let sum = 0.0f32
+    for j in ids {
+        let w = std.f32.exp(logits[j] - maximum)
+        weights.push(w)
+        sum += w
+    }
+    for j in 0..weights.len() { weights[j] /= sum }
+    (ids, weights)
+}
+
+/// RMS-normalise a single head; Gemma's q and k use independent per-head vectors.
+pub fn head_norm(x: [f32], weights: [f32], epsilon: f32) -> Vec<f32> {
+    let result: Vec<f32> = []
+    if x.len() == 0 { return result }
+    let sum = 0.0f32
+    for value in x { sum += value * value }
+    let inv = 1.0 / std.f32.sqrt(sum / x.len().to_f32() + epsilon)
+    for j in 0..x.len() { result.push(x[j] * inv * weights[j]) }
+    result
+}
+
+/// Full attention rotates only the first fraction of pairs, SWA rotates all pairs.
+pub fn rotate(mut x: Vec<f32>, position: i64, base: f32, pairs: u64) -> Vec<f32> {
+    for j in 0..pairs {
+        let angle = position.to_f32() / std.f32.pow(base, (2 * j).to_f32() / x.len().to_f32())
+        let c = std.f32.cos(angle)
+        let s = std.f32.sin(angle)
+        let a = x[2 * j]
+        let b = x[2 * j + 1]
+        x[2 * j] = a * c - b * s
+        x[2 * j + 1] = a * s + b * c
+    }
+    x
+}
+
+/// Exact tanh GELU used by Gemma's dense and routed feed-forward projections.
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+}

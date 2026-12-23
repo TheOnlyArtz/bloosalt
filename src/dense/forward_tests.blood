@@ -1,0 +1,23 @@
+namespace basalt.dense
+
+test "SwiGLU zero gate has zero output" {
+    let gate: Vec<f32> = [0.0, 0.0]
+    let up: Vec<f32> = [2.0, -3.0]
+    let out = swiglu(gate.view_of(), up.view_of())
+    assert out[0] == 0.0 && out[1] == 0.0
+}
+test "one cached attention position returns its value" {
+    let q: Vec<f32> = [1.0, 0.0]
+    let k: Vec<f32> = [1.0, 0.0]
+    let v: Vec<f32> = [3.0, -2.0]
+    let out = attend(q.view_of(), k.view_of(), v.view_of(), 2)
+    assert out[0] == 3.0 && out[1] == -2.0
+}
+test "delta update records the new value on unit key" {
+    let state: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let k: Vec<f32> = [1.0, 0.0]
+    let v: Vec<f32> = [3.0, 4.0]
+    let updated = delta_update(mut state, k.view_of(), v.view_of(), 1.0, 1.0)
+    let readback = delta_read(updated.view_of(), k.view_of())
+    assert readback[0] == 3.0 && readback[1] == 4.0
+}

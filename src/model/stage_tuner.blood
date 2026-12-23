@@ -1,0 +1,38 @@
+namespace basalt.model
+
+pub struct StageTuner { pub end: i32, pub cut: i32, pub widest: i32, pub active: bool }
+pub fn stage_tuner(end: i32, cut: i32, widest: i32, active: bool) -> StageTuner {
+    StageTuner { end, cut, widest, active }
+}
+pub fn read_ms(t: StageTuner, n1: i32, a: f64, b: f64, chunks: i32) -> f64 {
+    let n0 = (t.end - n1).to_f64()
+    let done = 0.0
+    for j in 1..chunks + 1 {
+        let start = j.to_f64() * n0 * a
+        done = (if start > done { start } else { done }) + n1.to_f64() * b
+    }
+    done + n1.to_f64() * a
+}
+/// Infer the main card's cost by bisection of the observed pipeline completion time.
+pub fn observe_stage(mut t: StageTuner, cut: i32, chunks: i32, total_ms: f64, stage_ms: f64) -> bool {
+    let n1 = t.end - cut
+    if !t.active || chunks < 4 || n1 < 1 || cut < 1 || total_ms <= 0.0 || stage_ms <= 0.0 { return false }
+    let b = stage_ms / (chunks * n1).to_f64()
+    let lo = 0.0
+    let hi = total_ms / cut.to_f64()
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi)
+        if read_ms(t, n1, mid, b, chunks) < total_ms { lo = mid } else { hi = mid }
+    }
+    let a = 0.5 * (lo + hi)
+    let best = t.end - t.cut
+    let best_ms = read_ms(t, best, a, b, chunks)
+    let keep = best_ms
+    for n in 0..t.end - t.widest + 1 {
+        let ms = read_ms(t, n, a, b, chunks)
+        if ms < best_ms { best_ms = ms; best = n }
+    }
+    if best == t.end - t.cut || best_ms >= 0.97 * keep { return false }
+    t.cut = t.end - best
+    true
+}

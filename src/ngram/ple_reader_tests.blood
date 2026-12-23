@@ -1,0 +1,22 @@
+namespace basalt.ngram
+
+test "PLE rows preserve byte order and zero invalid indices" {
+    let table: Vec<u8> = [10, 11, 12, 13, 20, 21, 22, 23]
+    let reader = open(table.view_of(), 0, 2, 4, 8, .Direct)?
+    let got = reader.read_rows([1, 0, 1, 9])
+    assert got.len() == 16
+    assert got[0] == 20
+    assert got[4] == 10
+    assert got[8] == 20
+    assert got[12] == 0
+    assert reader.stats.cache_hits == 1
+    assert reader.stats.reads == 1
+}
+
+test "RAM mode avoids direct read accounting" {
+    let table: Vec<u8> = [3, 4, 5, 6]
+    let reader = open(table.view_of(), 0, 2, 2, 0, .Ram)?
+    let got = reader.read_rows([0, 1])
+    assert got[3] == 6
+    assert reader.stats.reads == 0
+}

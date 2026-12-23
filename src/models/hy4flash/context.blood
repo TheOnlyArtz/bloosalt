@@ -1,0 +1,43 @@
+namespace basalt.models.hy4flash
+
+/// MLA cache accounting: 512 latent and 64 rotary coordinates per position.
+pub fn sparse_cache_bytes(positions: u64, sparse_layers: u64, fp8: bool) -> u64 fails { basalt.core.EngineError } {
+    let row: u64 = if fp8 { 656 } else { 1152 }
+    let groups = positions / 4 + 1
+    let each = positions.checked_mul(row) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 sparse rows" }
+    let pooled = groups.checked_mul(256) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 pooled keys" }
+    (each.checked_add(pooled) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 sparse layer" }).checked_mul(sparse_layers) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 sparse cache" }
+}
+
+pub fn context_bytes(positions: u64, sparse_layers: u64, fp8: bool) -> u64 fails { basalt.core.EngineError } {
+    let keys = (positions / 4 + 1).checked_mul(4) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 index workspace" }
+    sparse_cache_bytes(positions, sparse_layers, fp8)?.checked_add(keys) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 context" }
+}
+
+pub fn ring_bytes(window: u64, swa_layers: u64) -> u64 fails { basalt.core.EngineError } {
+    let rows = window.checked_mul(swa_layers) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 window rings" }
+    rows.checked_mul(1152) ?? fail basalt.core.EngineError.Overflow { operation: "Hy4 window rings" }
+}
+
+/// Basalt's elastic backing starts with at most 32768 positions and may use half the free card.
+pub fn plan_context(requested: i64, native: i64, free_bytes: u64, sparse_layers: u64, fp8: bool) -> i64 fails { basalt.core.EngineError } {
+    let cap = if native > 0 { native } else { 8192 }
+    if requested < 1024 { fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "Hy4-flash needs at least 1024 positions" } }
+    if requested > cap { fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "past Hy4-flash native context" } }
+    let base = if requested < 32768 { requested } else { 32768 }
+    if context_bytes(base.to_u64(), sparse_layers, fp8)? > free_bytes / 2 {
+        fail basalt.core.EngineError.Refused { message: "Hy4-flash initial latent caches exceed half the free memory" }
+    }
+    requested
+}
+
+pub fn default_vram_reserve_mib(cards: i32) -> i32 { if cards > 1 { 512 } else { 1536 } }
+
+/// Sparse layers are 0, 1, 5, 9, ..., 41; the remainder use a 512-position ring.
+pub fn indexed_layer(layer: i32) -> bool { layer == 0 || (layer >= 1 && layer <= 41 && (layer - 1) % 4 == 0) }
+
+/// The indexer always retains the current group and at most 511 earlier groups.
+pub fn index_groups(positions: u64) -> u64 {
+    let groups = positions / 4 + 1
+    if groups < 512 { groups } else { 512 }
+}

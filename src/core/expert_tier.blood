@@ -1,0 +1,90 @@
+namespace basalt.core
+
+/// Per-layer placement and routing counters. Home is immutable except for explicit promotions.
+@derive(Copy)
+pub struct ExpertSlot {
+    pub home: ExpertHome
+    pub resident: bool
+    pub last_use: u64
+    pub last_miss: u64
+    pub looks: u16
+    pub uses: u16
+}
+
+pub struct ExpertTier {
+    pub n_expert: u64
+    pub n_layers: u64
+    pub slots: Vec<ExpertSlot>
+    pub token: u64
+    pub hits: u64
+    pub misses: u64
+    pub promote_uses: u16
+    pub half_life: u64
+}
+
+pub fn ExpertTier.new(n_layers: u64, n_expert: u64, homes: TierHomes, copies: i32) -> ExpertTier fails { EngineError } {
+    if n_expert == 0 || n_layers == 0 || n_layers > 18446744073709551615 / n_expert {
+        fail EngineError.InvalidConfig { field: "experts", message: "invalid layer/expert geometry" }
+    }
+    let slots: Vec<ExpertSlot> = []
+    for _layer in 0..n_layers {
+        for rank in 0..n_expert {
+            let home = place_of_rank(homes, copies, rank.to_i32())
+            slots.push(ExpertSlot { home, resident: home is .Vram | .Peer, last_use: 0, last_miss: 0, looks: 0, uses: 0 })
+        }
+    }
+    ExpertTier { n_expert, n_layers, slots, token: 0, hits: 0, misses: 0, promote_uses: 12, half_life: 128 }
+}
+
+pub fn ExpertTier.begin_token(mut tier: ExpertTier, count: u64) {
+    if tier.half_life > 0 && tier.token / tier.half_life != (tier.token + count) / tier.half_life {
+        for i in 0..tier.slots.len() { tier.slots[i].looks /= 2 }
+    }
+    tier.token += count
+}
+
+/// Lookup records every distinct routed expert; negative one denotes a dropped tail route.
+pub fn ExpertTier.lookup(mut tier: ExpertTier, layer: u64, ids: [i32]) -> Vec<ExpertHome> fails { EngineError } {
+    if layer >= tier.n_layers { fail EngineError.Malformed { area: "expert route", message: "layer outside expert tier" } }
+    let out: Vec<ExpertHome> = []
+    for id in ids {
+        if id == -1 { out.push(.File); continue }
+        if id < 0 || id.to_u64() >= tier.n_expert {
+            fail EngineError.Malformed { area: "expert route", message: "expert id outside layer" }
+        }
+        let at = layer * tier.n_expert + id.to_u64()
+        let home = tier.slots[at].home
+        if tier.slots[at].resident { tier.hits += 1 } else {
+            tier.misses += 1
+            tier.slots[at].last_miss = tier.token + 1
+            let next = count_use(tier.slots[at].uses, tier.promote_uses)
+            tier.slots[at].uses = next.0
+        }
+        tier.slots[at].last_use = tier.token + 1
+        if tier.slots[at].looks < 15 { tier.slots[at].looks += 1 }
+        out.push(home)
+    }
+    out
+}
+
+/// Replace the coldest non-busy copy, preferring fewer recent uses then older timestamps.
+pub fn ExpertTier.promote(mut tier: ExpertTier, layer: u64, expert: u64, busy: [i32]) -> bool fails { EngineError } {
+    if layer >= tier.n_layers || expert >= tier.n_expert { fail EngineError.Malformed { area: "promotion", message: "expert outside tier" } }
+    let target = layer * tier.n_expert + expert
+    if tier.slots[target].resident || tier.slots[target].home is .File { return false }
+    let pick: Option<u64> = .None
+    for id in 0..tier.n_expert {
+        let at = layer * tier.n_expert + id
+        if !tier.slots[at].resident || tier.slots[at].home is .Vram | .Peer { continue }
+        let blocked = false
+        for b in busy { if b >= 0 && b.to_u64() == id { blocked = true } }
+        if blocked { continue }
+        if pick is .None { pick = .Some(at) } else if pick is .Some(v) && yields_before(tier.slots[at].looks, tier.slots[at].last_use, tier.slots[v].looks, tier.slots[v].last_use) { pick = .Some(at) }
+    }
+    if pick is .Some(victim) {
+        tier.slots[victim].resident = false
+        tier.slots[target].resident = true
+        return true
+    }
+    false
+}

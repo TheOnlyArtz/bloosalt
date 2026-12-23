@@ -1,0 +1,59 @@
+namespace basalt.spec
+
+/// Exact suffix lookup. Searches the entire history rather than Basalt's bounded hash ways;
+/// this preserves the longest-match rule even when a frequently occurring trigram evicts an older hit.
+pub struct SuffixDrafter { pub history: Vec<i32>, pub min_match: i32, pub max_match: i32, pub last_match: i32 }
+pub struct Proposal { pub tokens: Vec<i32>, pub matched: i32 }
+pub fn drafter(min_match: i32, max_match: i32) -> SuffixDrafter {
+    let low = std.num.clamp(min_match, 3, 2147483647)
+    SuffixDrafter { history: [], min_match: low, max_match: std.num.clamp(max_match, low, 2147483647), last_match: 0 }
+}
+pub fn reset(mut d: SuffixDrafter) {
+    d.history.truncate(0)
+    d.last_match = 0
+}
+pub fn append(mut d: SuffixDrafter, token: i32) { d.history.push(token) }
+pub fn sync(mut d: SuffixDrafter, tokens: [i32]) {
+    let common = d.history.len() <= tokens.len()
+    if common {
+        for i in 0..d.history.len() {
+            if d.history[i] != tokens[i] { common = false; break }
+        }
+    }
+    if !common { d.history.truncate(0) }
+    for i in d.history.len()..tokens.len() { d.history.push(tokens[i]) }
+    d.last_match = 0
+}
+/// A proposed continuation is always contained in history, including periodic overlaps.
+pub fn propose_after(d: SuffixDrafter, extra: [i32], max_k: i32) -> Proposal {
+    let total = d.history.len() + extra.len()
+    let out: Vec<i32> = []
+    if total < 4 || max_k <= 0 { return Proposal { tokens: out, matched: 0 } }
+    let cur = total - 1
+    let best = 0u64
+    let best_len = 0i32
+    for p in 0..cur {
+        let len = 0i32
+        while len < d.max_match && len.to_u64() <= p && len.to_u64() <= cur && at(d.history, extra, p - len.to_u64()) == at(d.history, extra, cur - len.to_u64()) {
+            len += 1
+        }
+        // Traversing oldest to newest, a tie is replaced by the newer occurrence.
+        if len >= best_len && len > 0 { best_len = len; best = p }
+    }
+    if best_len < d.min_match { return Proposal { tokens: out, matched: 0 } }
+    let q = best + 1
+    while q <= cur && out.len() < max_k.to_u64() {
+        out.push(at(d.history, extra, q))
+        q += 1
+    }
+    Proposal { tokens: out, matched: best_len }
+}
+priv fn at(history: Vec<i32>, extra: [i32], index: u64) -> i32 {
+    if index < history.len() { history[index] } else { extra[index - history.len()] }
+}
+pub fn propose(mut d: SuffixDrafter, max_k: i32) -> Proposal {
+    let empty: Vec<i32> = []
+    let p = propose_after(d, empty.view_of(), max_k)
+    d.last_match = p.matched
+    p
+}

@@ -1,0 +1,32 @@
+namespace basalt.spec
+
+test "lookup proposes continuation of the longest repeated suffix" {
+    let d = drafter(3, 32)
+    let history: Vec<i32> = [10, 20, 30, 40, 50, 60, 10, 20, 30]
+    sync(mut d, history.view_of())
+    let p = propose(mut d, 4)
+    assert p.matched == 3
+    assert p.tokens.len() == 3
+    assert p.tokens[0] == 40
+    assert p.tokens[2] == 60
+}
+test "virtual suffix proposal does not mutate accepted history" {
+    let d = drafter(3, 32)
+    let history: Vec<i32> = [1, 2, 3, 4, 5]
+    sync(mut d, history.view_of())
+    let extra: Vec<i32> = [1, 2, 3]
+    let p = propose_after(d, extra.view_of(), 2)
+    assert p.matched == 3
+    assert p.tokens[0] == 4
+    assert d.history.len() == 5
+}
+test "baseline cost retains Basalt single token numbers" {
+    let c = default_cost()
+    let ms = step_ms(c, 0, false)
+    assert ms > 20.0 && ms < 22.0
+}
+test "controller never chooses more than available lookup drafts" {
+    let c = controller(default_cost(), 0.05, 0.05)
+    let choice = choose(c, 2, 20, false)
+    assert choice.k <= 2
+}

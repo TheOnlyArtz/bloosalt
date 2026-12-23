@@ -1,0 +1,47 @@
+namespace basalt.artifact
+
+/// gguf.inspect_strict validates all v2/v3 metadata types, arrays, tensor blocks and table boundaries.
+pub fn parse_gguf(data: [u8], shard: u64, mut tensors: Vec<Tensor>, mut metadata: Vec<Metadata>) fails { basalt.core.EngineError } {
+    let info = gguf.inspect_strict(data, data.len())
+    if info.status != .Ok {
+        fail basalt.core.EngineError.Malformed { area: "GGUF", message: "invalid v2/v3 header, metadata or tensor directory" }
+    }
+    let kvs = gguf.KvIter.new(info)
+    while kvs.next(data) is .Some(kv) {
+        let key = kv.key.to_str(data) ?? ""
+        if key == "" { fail basalt.core.EngineError.Malformed { area: "GGUF", message: "invalid metadata key" } }
+        let value: MetadataValue = match kv.value_type {
+            .String => .String(kv.to_str(data) ?? ""),
+            .Uint8 => .Unsigned((kv.as_u8(data) ?? 0).to_u64()),
+            .Uint16 => .Unsigned((kv.as_u16(data) ?? 0).to_u64()),
+            .Uint32 => .Unsigned((kv.as_u32(data) ?? 0).to_u64()),
+            .Uint64 => .Unsigned(kv.as_u64(data) ?? 0),
+            .Int8 => .Signed((kv.as_i8(data) ?? 0).to_i64()),
+            .Int16 => .Signed((kv.as_i16(data) ?? 0).to_i64()),
+            .Int32 => .Signed((kv.as_i32(data) ?? 0).to_i64()),
+            .Int64 => .Signed(kv.as_i64(data) ?? 0),
+            .Array => {
+                let a = kv.as_array_info(data) ?? gguf.ArrayInfo { elem_type: .Uint8, count: 0, data_offset: 0 }
+                let end = gguf.skip_value(data, kv.value_offset, kv.value_type) ?? a.data_offset
+                .Array { element_type: a.elem_type.to_u32(), count: a.count, bytes: std.slice.to_vec(data[a.data_offset..end]) }
+            },
+            _ => {
+                let end = gguf.skip_value(data, kv.value_offset, kv.value_type) ?? kv.value_offset
+                .Other { tag: kv.value_type.to_u32(), bytes: std.slice.to_vec(data[kv.value_offset..end]) }
+            }
+        }
+        metadata.push(Metadata { key, value })
+    }
+    let iter = gguf.TensorIter.new(info)
+    while iter.next(data) is .Some(raw) {
+        let dtype = basalt.core.DType.from_id(raw.elem_type.to_i32()) ?? fail basalt.core.EngineError.Unsupported { feature: "unknown GGML tensor type" }
+        let name = raw.name.to_str(data) ?? fail basalt.core.EngineError.Malformed { area: "GGUF", message: "invalid tensor name" }
+        for prev in tensors {
+            if prev.name == name { fail basalt.core.EngineError.Malformed { area: "GGUF", message: "duplicate tensor across shards" } }
+        }
+        let dims: Vec<u64> = []
+        for i in 0..raw.n_dims.to_u64() { dims.push(raw.dims[i]) }
+        if raw.offset > std.u64.MAX - info.data_offset { fail basalt.core.EngineError.Overflow { operation: "tensor offset" } }
+        tensors.push(Tensor { name, dtype, dims, shard, offset: info.data_offset + raw.offset, bytes: raw.byte_len })
+    }
+}

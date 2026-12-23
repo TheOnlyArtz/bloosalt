@@ -1,0 +1,10 @@
+namespace basalt.models.inkling2
+
+test "Inkling second core pass reads prelude and the previous message bank" {
+    let w = walk(24, 6, 6, 18, 3)?
+    assert w.steps[18].input == .Pre && w.steps[18].messages && w.steps[18].bank_first == .I12a
+}
+test "Inkling third core pass reads the other middle bank" {
+    let w = walk(24, 6, 6, 18, 3)?
+    assert w.steps[30].input == .Pre && w.steps[30].bank_first == .I12b && w.steps[42].input == .I18
+}

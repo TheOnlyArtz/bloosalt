@@ -1,0 +1,84 @@
+namespace basalt.grammar
+
+/// Exact alternatives of a GBNF start rule. State is a set of surviving (alternative, byte offset) pairs.
+pub struct Guard { pub alternatives: Vec<Vec<u8>>, pub positions: Vec<Position>, pub tokenizer: basalt.tokenizer.Tokenizer }
+pub struct Position { pub alternative: u64, pub offset: u64 }
+
+/// Parse quoted GBNF literals and alternatives; rejects unsupported operators instead of silently permitting all tokens.
+pub fn literal_grammar(source: str, tokenizer: basalt.tokenizer.Tokenizer) -> Guard fails { basalt.core.EngineError } {
+    let bytes: [u8] = source
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] != ':' { i += 1 }
+    if i + 2 >= bytes.len() || bytes[i + 1] != ':' || bytes[i + 2] != '=' { fail basalt.core.EngineError.Grammar { message: "expected start ::= rule" } }
+    i += 3
+    let alternatives: Vec<Vec<u8>> = []
+    let value: Vec<u8> = []
+    let quoted = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quoted {
+            if b == '"' { quoted = false }
+            else if b == '\\' {
+                i += 1
+                if i >= bytes.len() { fail basalt.core.EngineError.Grammar { message: "unfinished escape" } }
+                let escaped = bytes[i]
+                if escaped == 'n' { value.push('\n') }
+                else if escaped == 'r' { value.push('\r') }
+                else if escaped == 't' { value.push('\t') }
+                else if escaped == '"' || escaped == '\\' { value.push(escaped) }
+                else { fail basalt.core.EngineError.Grammar { message: "unsupported escape" } }
+            } else { value.push(b) }
+        } else if b == '"' { quoted = true }
+        else if b == '|' { alternatives.push(value.clone()); value.clear() }
+        else if b != ' ' && b != '\t' && b != '\r' && b != '\n' { fail basalt.core.EngineError.Grammar { message: "nonliteral grammar operator" } }
+        i += 1
+    }
+    if quoted { fail basalt.core.EngineError.Grammar { message: "unterminated literal" } }
+    alternatives.push(value)
+    let positions: Vec<Position> = []
+    for j in 0..alternatives.len() { positions.push(Position { alternative: j, offset: 0 }) }
+    Guard { alternatives, positions, tokenizer }
+}
+
+/// A JSON literal is a complete valid JSON document; escaping is done by the JSON encoder.
+pub fn json_literal(value: std.json.Value, tokenizer: basalt.tokenizer.Tokenizer) -> Guard fails { basalt.core.EngineError } {
+    let encoded = value.encode()
+    let bytes: Vec<u8> = std.slice.to_vec(encoded)
+    Guard { alternatives: [bytes], positions: [Position { alternative: 0, offset: 0 }], tokenizer }
+}
+
+pub fn allowed_bytes(g: Guard, bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    for state in g.positions {
+        let target = g.alternatives[state.alternative]
+        if state.offset <= target.len() && bytes.len() <= target.len() - state.offset && std.slice.eq(target[state.offset..state.offset + bytes.len()], bytes) { return true }
+    }
+    false
+}
+
+/// Negative infinity excludes a token before sampling, including in speculative verification.
+pub fn mask(g: Guard, t: basalt.tokenizer.Tokenizer) -> Vec<f32> fails { basalt.core.EngineError } {
+    let result: Vec<f32> = []
+    for i in 0..t.raw.len() {
+        if allowed_bytes(g, t.raw[i]) { result.push(0.0) } else { result.push(-std.f32.INFINITY) }
+    }
+    result
+}
+
+pub fn accept(mut g: Guard, token: i32) fails { basalt.core.EngineError } {
+    let bytes = basalt.tokenizer.token_bytes(g.tokenizer, token)?
+    let next: Vec<Position> = []
+    for state in g.positions {
+        let target = g.alternatives[state.alternative]
+        if state.offset <= target.len() && bytes.len() <= target.len() - state.offset && std.slice.eq(target[state.offset..state.offset + bytes.len()], bytes) {
+            next.push(Position { alternative: state.alternative, offset: state.offset + bytes.len() })
+        }
+    }
+    if next.len() == 0 { fail basalt.core.EngineError.Grammar { message: "token violates grammar" } }
+    g.positions = next
+}
+
+pub fn complete(g: Guard) -> bool {
+    for state in g.positions { if state.offset == g.alternatives[state.alternative].len() { return true } }
+    false
+}

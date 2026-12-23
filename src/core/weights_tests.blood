@@ -1,0 +1,7 @@
+namespace basalt.core
+
+test "a missing weight is rejected" {
+    let file = basalt.artifact.ModelFile { shards: [], tensors: [], metadata: [], sections: [] }
+    let weights = WeightStore.from_file(move file)
+    assert (try { get(weights, "absent") }) is .Err(EngineError.NotFound { .. })
+}

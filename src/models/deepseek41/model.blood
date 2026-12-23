@@ -1,0 +1,55 @@
+namespace basalt.models.deepseek41
+
+/// Loaded pack geometry and the immutable, validated tensor directory. Tensor bytes remain owned by file.
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub layers: i64,
+    pub embedding: i64,
+    pub experts: i64,
+    pub used: i64,
+    pub context: i64,
+    pub kv_fp8: bool,
+    pub skip_prompt: bool
+}
+
+/// The per-slot history is separate from the immutable model and other slots.
+pub struct Session {
+    pub slot: u64,
+    pub position: i64,
+    pub history: Vec<i32>,
+    pub compressed_keys: Vec<Vec<f32>>,
+    pub compressed_values: Vec<Vec<f32>>
+}
+
+priv fn required(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
+    let n = basalt.artifact.metadata_i64(file, key) ?? fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "missing pack geometry $key" }
+    if n <= 0 { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "nonpositive geometry $key" } }
+    n
+}
+
+pub fn load(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "arch") ?? basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "deepseek41" { fail basalt.core.EngineError.Unsupported { feature: "pack architecture is not deepseek41" } }
+    let layers = required(file, "deepseek41.block_count")?
+    let embedding = required(file, "deepseek41.embedding_length")?
+    let experts = required(file, "deepseek41.expert_count")?
+    let used = required(file, "deepseek41.expert_used_count")?
+    if used > 8 || used > experts || embedding % 32 != 0 {
+        fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "invalid expert or embedding geometry" }
+    }
+    if req.rope.type_name != "" || req.rope.scale != 0.0 || req.rope.freq_base != 0.0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "rope", message: "DeepSeek uses model-native YaRN; --rope-* overrides are refused" }
+    }
+    if req.kv != "fp8" && req.kv != "fp16" { fail basalt.core.EngineError.InvalidConfig { field: "kv", message: "expected fp8 or fp16" } }
+    let native = basalt.artifact.metadata_i64(file, "deepseek41.context_length") ?? 8192
+    let context = if req.max_context > 0 { req.max_context } else { 8192 }
+    if context < 1024 || context > native {
+        fail basalt.core.EngineError.InvalidConfig { field: "max-context", message: "outside DeepSeek pack context" }
+    }
+    Model { file: file.clone(), layers, embedding, experts, used, context, kv_fp8: req.kv == "fp8", skip_prompt: req.prompt_skip }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if slot >= req.sessions.to_u64() || m.layers <= 0 { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" } }
+    Session { slot, position: 0, history: [], compressed_keys: [], compressed_values: [] }
+}

@@ -1,0 +1,146 @@
+namespace basalt.models.qwen4exp
+
+/// CPU reference for a GGML-axis-order matrix (input dimension contiguous).
+pub fn project(x: [f32], weights: [f32], output: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let n = x.len()
+    if n == 0 || output > 0 && output > weights.len() / n || weights.len() != n * output {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp.matrix", message: "projection shape differs from input and output" }
+    }
+    let y = Vec.filled<f32>(output, 0.0)
+    for row in 0..output {
+        let sum: f32 = 0.0
+        for col in 0..n { sum += weights[row * n + col] * x[col] }
+        y[row] = sum
+    }
+    y
+}
+
+pub fn rms(x: [f32], scale: [f32], epsilon: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() == 0 || scale.len() != x.len() || epsilon <= 0.0 {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp.norm", message: "norm width or epsilon is invalid" }
+    }
+    let sq: f32 = 0.0
+    for a in x { sq += a * a }
+    let inv = 1.0 / (sq / x.len().to_f32() + epsilon).sqrt()
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    for i in 0..x.len() { out[i] = x[i] * scale[i] * inv }
+    out
+}
+
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+pub fn silu(x: f32) -> f32 { x * sigmoid(x) }
+
+/// The indexer's pooled key scores select WHOLE four-cell blocks, not individual cells.
+/// Equal scores favor earlier blocks; causal masking truncates the last block.
+pub fn sparse_cells(scores: [f32], top_cells: u64) -> Vec<u64> fails { basalt.core.EngineError } {
+    if top_cells == 0 || top_cells % 4 != 0 || scores.len() % 4 != 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "indexer.top_k", message: "indexer requires whole four-cell blocks" }
+    }
+    let used = Vec.filled<bool>(scores.len() / 4, false)
+    let chosen: Vec<u64> = []
+    let count = if top_cells / 4 < used.len() { top_cells / 4 } else { used.len() }
+    for _ in 0..count {
+        let best: u64 = 0
+        let found = false
+        let value: f32 = 0.0
+        for block in 0..used.len() {
+            if !used[block] {
+                let score: f32 = 0.0
+                for j in 0..4 { score += scores[block * 4 + j] }
+                if !found || score > value { best = block; value = score; found = true }
+            }
+        }
+        used[best] = true
+        for j in 0..4 { chosen.push(best * 4 + j) }
+    }
+    chosen
+}
+
+/// Stable top-k sigmoid router. Basalt normalizes only the selected weights when configured.
+pub struct Route { pub ids: Vec<u64>, pub weights: Vec<f32> }
+pub fn route(logits: [f32], k: u64, normalize: bool) -> Route fails { basalt.core.EngineError } {
+    if k == 0 || k > 10 || k > logits.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "expert_used_count", message: "router k must fit expert count and ten-entry scratch" }
+    }
+    let taken = Vec.filled<bool>(logits.len(), false)
+    let ids: Vec<u64> = []
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    for _ in 0..k {
+        let best: u64 = 0
+        let found = false
+        for i in 0..logits.len() {
+            if !taken[i] && (!found || logits[i] > logits[best]) { best = i; found = true }
+        }
+        taken[best] = true
+        ids.push(best)
+        let w = sigmoid(logits[best])
+        weights.push(w)
+        total += w
+    }
+    if normalize {
+        for i in 0..k { weights[i] /= total }
+    }
+    Route { ids, weights }
+}
+
+/// SwiGLU expert, with independent gate/up and down matrices; shared and routed
+/// experts run the same arithmetic, differing only in their outer gate/route.
+pub fn expert(x: [f32], gate: [f32], up: [f32], down: [f32], width: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = project(x, gate, width)?
+    let u = project(x, up, width)?
+    let activated = Vec.filled<f32>(width, 0.0)
+    for i in 0..width { activated[i] = silu(g[i]) * u[i] }
+    project(activated.view_of(), down, x.len())?
+}
+
+/// Gated delta net: S <- exp(gate)*S + beta*k*(v - exp(gate)*k^T*S).
+/// State is [key channel][value head][value channel]. The key head is
+/// value_head modulo key_heads, as in native_gdn.cu.
+pub fn delta_step(mut state: Vec<f32>, keys: [f32], values: [f32], alpha: [f32], beta: [f32], key_heads: u64, value_heads: u64, dim: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if key_heads == 0 || value_heads == 0 || value_heads % key_heads != 0 || dim == 0 || keys.len() != key_heads * dim || values.len() != value_heads * dim || alpha.len() != value_heads || beta.len() != value_heads || state.len() != value_heads * dim * dim {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp.gdn", message: "delta state or head geometry differs" }
+    }
+    for h in 0..value_heads {
+        let kh = h % key_heads
+        let decay = alpha[h].exp()
+        for v in 0..dim {
+            let prediction: f32 = 0.0
+            for d in 0..dim { prediction += state[(d * value_heads + h) * dim + v] * keys[kh * dim + d] }
+            let error = (values[h * dim + v] - decay * prediction) * beta[h]
+            for d in 0..dim {
+                let at = (d * value_heads + h) * dim + v
+                state[at] = decay * state[at] + error * keys[kh * dim + d]
+            }
+        }
+    }
+    state
+}
+
+/// Scaled multi-query sparse attention over selected cache cells, fp32 online softmax.
+pub fn attend(q: [f32], keys: [f32], values: [f32], selected: [u64], cached: u64, heads: u64, kv_heads: u64, dim: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || dim == 0 || q.len() != heads * dim || keys.len() != cached * kv_heads * dim || values.len() != keys.len() {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp.qsa", message: "attention cache or head dimensions differ" }
+    }
+    let result = Vec.filled<f32>(heads * dim, 0.0)
+    for h in 0..heads {
+        let m: f32 = -std.f32.INFINITY
+        let denom: f32 = 0.0
+        let kvh = h / (heads / kv_heads)
+        for cell in selected {
+            if cell >= cached { fail basalt.core.EngineError.Malformed { area: "qwen4exp.qsa", message: "indexer selected a future cache cell" } }
+            let off = (cell * kv_heads + kvh) * dim
+            let dot: f32 = 0.0
+            for d in 0..dim { dot += q[h * dim + d] * keys[off + d] }
+            let score = dot / dim.to_f32().sqrt()
+            let next_m = if score > m { score } else { m }
+            let old = (m - next_m).exp()
+            let weight = (score - next_m).exp()
+            for d in 0..dim { result[h * dim + d] = result[h * dim + d] * old + weight * values[off + d] }
+            denom = denom * old + weight
+            m = next_m
+        }
+        if denom > 0.0 { for d in 0..dim { result[h * dim + d] /= denom } }
+    }
+    result
+}

@@ -1,0 +1,46 @@
+namespace basalt.program.cli
+
+/// Stable log-sum-exp over finite logits; invalid rows fail instead of silently scoring NaN.
+pub fn logsumexp(values: [f32]) -> f64 fails { basalt.core.EngineError } {
+    if values.len == 0 { fail basalt.core.EngineError.Malformed { area: "quality", message: "empty logits row" } }
+    let top: f64 = values[0].to_f64()
+    for value in values {
+        let v = value.to_f64()
+        if !v.is_finite() { fail basalt.core.EngineError.Malformed { area: "quality", message: "nonfinite logit" } }
+        if v > top { top = v }
+    }
+    let sum: f64 = 0.0
+    for value in values { sum += std.math.exp(value.to_f64() - top) }
+    top + std.math.ln(sum)
+}
+
+/// Negative log likelihood for the actual target token, in nats.
+pub fn token_nll(values: [f32], target: i32) -> f64 fails { basalt.core.EngineError } {
+    if target < 0 || target.to_u64() >= values.len {
+        fail basalt.core.EngineError.Malformed { area: "quality", message: "target token outside vocabulary" }
+    }
+    logsumexp(values)? - values[target.to_u64()].to_f64()
+}
+
+/// D_KL(reference || candidate) using the complete vocabulary, not just top-k.
+pub fn row_kld(reference: [f32], candidate: [f32]) -> f64 fails { basalt.core.EngineError } {
+    if reference.len != candidate.len {
+        fail basalt.core.EngineError.Malformed { area: "quality", message: "vocabulary widths differ" }
+    }
+    let ref_z = logsumexp(reference)?
+    let alt_z = logsumexp(candidate)?
+    let divergence: f64 = 0.0
+    for i in 0..reference.len {
+        let lp = reference[i].to_f64() - ref_z
+        let lq = candidate[i].to_f64() - alt_z
+        divergence += std.math.exp(lp) * (lp - lq)
+    }
+    divergence
+}
+
+pub fn perplexity(nll_sum: f64, tokens: u64) -> f64 fails { basalt.core.EngineError } {
+    if tokens == 0 || !nll_sum.is_finite() || nll_sum < 0.0 {
+        fail basalt.core.EngineError.Malformed { area: "quality", message: "invalid perplexity sample" }
+    }
+    std.math.exp(nll_sum / tokens.to_f64())
+}

@@ -1,0 +1,57 @@
+namespace basalt.models.ernie55
+
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub layers: i64,
+    pub embedding: i64,
+    pub experts: i64,
+    pub used: i64,
+    pub context: i64,
+    pub kv_fp8: bool
+}
+
+pub struct Session {
+    pub position: i64,
+    pub history: Vec<i32>,
+    pub hca_compressed: Vec<Vec<f32>>,
+    pub dsa_latent: Vec<Vec<f32>>,
+    pub dsa_index: Vec<Vec<f32>>,
+    pub streams: Vec<Vec<f32>>
+}
+
+priv fn required(file: basalt.artifact.ModelFile, name: str) -> i64 fails { basalt.core.EngineError } {
+    let key = "ernie55.$name"
+    let n = basalt.artifact.metadata_i64(file, key) ?? fail basalt.core.EngineError.Malformed { area: "ernie55", message: "missing $key" }
+    if n <= 0 { fail basalt.core.EngineError.Malformed { area: "ernie55", message: "nonpositive $key" } }
+    n
+}
+
+pub fn load(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "ernie55" { fail basalt.core.EngineError.Unsupported { feature: "pack architecture is not ernie55" } }
+    let layers = required(file, "block_count")?
+    let embedding = required(file, "embedding_length")?
+    let experts = required(file, "expert_count")?
+    let used = required(file, "expert_used_count")?
+    if layers != 43 || experts != 512 || used != 10 || embedding % 32 != 0 {
+        fail basalt.core.EngineError.Malformed { area: "ernie55", message: "unsupported hybrid attention or routed expert geometry" }
+    }
+    if req.sessions != 1 || req.gpus.mode == .Tensor {
+        fail basalt.core.EngineError.InvalidConfig { field: "gpu-mode", message: "ERNIE supports one slot and one, peer or split GPU modes" }
+    }
+    if req.vision { fail basalt.core.EngineError.Unsupported { feature: "ERNIE-5.5 preview checkpoint has no vision encoder" } }
+    if req.kv != "fp8" && req.kv != "fp16" { fail basalt.core.EngineError.InvalidConfig { field: "kv", message: "expected fp8 or fp16" } }
+    let native = required(file, "context_length")?
+    let context = if req.max_context > 0 { req.max_context } else { 8192 }
+    if context < 1024 || context > native {
+        fail basalt.core.EngineError.InvalidConfig { field: "max-context", message: "outside ERNIE pack context" }
+    }
+    Model { file: file.clone(), layers, embedding, experts, used, context, kv_fp8: req.kv == "fp8" }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if slot != 0 || req.sessions != 1 || m.layers != 43 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "ERNIE uses one session" }
+    }
+    Session { position: 0, history: [], hca_compressed: [], dsa_latent: [], dsa_index: [], streams: [] }
+}

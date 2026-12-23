@@ -1,0 +1,48 @@
+namespace basalt.models.qwen4exp
+
+/// Shape variants compiled in the original Flash-Next engine.
+@derive(Copy, Eq)
+pub enum Shape { Flash, Moe, A3b }
+
+@derive(Copy, Eq)
+pub struct Geometry {
+    pub shape: Shape, pub hidden: u64, pub layers: u64, pub heads: u64,
+    pub kv_heads: u64, pub gdn_value_heads: u64, pub index_dim: u64,
+    pub expert_width: u64, pub rank: u64, pub experts: u64, pub top_k: u64,
+    pub index_top_k: u64, pub context: u64
+}
+
+pub fn flash_geometry() -> Geometry {
+    Geometry { shape: .Flash, hidden: 2560, layers: 48, heads: 24, kv_heads: 2,
+        gdn_value_heads: 48, index_dim: 128, expert_width: 640, rank: 320,
+        experts: 512, top_k: 10, index_top_k: 2048, context: 1048576 }
+}
+
+pub fn a3b_geometry() -> Geometry {
+    Geometry { shape: .A3b, hidden: 2048, layers: 40, heads: 16, kv_heads: 2,
+        gdn_value_heads: 32, index_dim: 128, expert_width: 512, rank: 256,
+        experts: 256, top_k: 8, index_top_k: 2048, context: 1048576 }
+}
+
+pub fn moe_geometry() -> Geometry {
+    Geometry { shape: .Moe, hidden: 2048, layers: 40, heads: 16, kv_heads: 2,
+        gdn_value_heads: 32, index_dim: 256, expert_width: 512, rank: 320,
+        experts: 256, top_k: 8, index_top_k: 2048, context: 1048576 }
+}
+
+pub fn is_qsa(layer: u64) -> bool { layer % 4 == 3 }
+pub fn gdn_channels(g: Geometry) -> u64 { 2 * 128 * 16 + 128 * g.gdn_value_heads }
+pub fn gdn_state_values(g: Geometry) -> u64 { 128 * 128 * g.gdn_value_heads }
+pub fn index_key_values(g: Geometry) -> u64 { g.index_dim }
+
+/// Refuse a corrupt geometry before allocating any recurrent or expert state.
+pub fn validate(g: Geometry) fails { basalt.core.EngineError } {
+    let shape_ok = match g.shape {
+        .Flash => g.hidden == 2560 && g.heads == 24 && g.gdn_value_heads == 48 && g.index_dim == 128 && g.expert_width == 640 && g.rank == 320,
+        .Moe => g.hidden == 2048 && g.heads == 16 && g.gdn_value_heads == 32 && g.index_dim == 256 && g.expert_width == 512 && g.rank == 320,
+        .A3b => g.hidden == 2048 && g.heads == 16 && g.gdn_value_heads == 32 && g.index_dim == 128 && g.expert_width == 512 && g.rank == 256
+    }
+    if !shape_ok || g.kv_heads != 2 || g.layers == 0 || g.layers % 4 != 0 || g.index_top_k == 0 || g.index_top_k % 4 != 0 || g.context == 0 || g.top_k > 10 || (g.experts > 0 && (g.top_k == 0 || g.top_k > g.experts)) {
+        fail basalt.core.EngineError.InvalidConfig { field: "qwen4exp.geometry", message: "width, indexer, layer interval or expert count is outside the compiled shapes" }
+    }
+}

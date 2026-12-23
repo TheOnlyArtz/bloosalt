@@ -1,0 +1,27 @@
+namespace basalt.kernels
+
+test "half subnormal and bf16 bits" {
+    assert fp16(0x3c00u16) == 1.0
+    assert fp16(0x0001u16) > 0.0
+    assert fp16(0x8000u16).to_bits() == 0x80000000u32
+    assert bf16(0x3f80u16) == 1.0
+}
+
+test "q2 symbols are minus one zero one two times scale" {
+    let b: Vec<u8> = [0x00, 0x3c, 0xe4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let row = dequant_block(basalt.core.DType.Q2_0, b.view_of())?
+    assert row[0] == -1.0 && row[1] == 0.0
+    assert row[2] == 1.0 && row[3] == 2.0
+}
+
+test "q4 halves use low and high nibble separately" {
+    let b: Vec<u8> = [0x00, 0x3c, 0x0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let row = dequant_block(basalt.core.DType.Q4_0, b.view_of())?
+    assert row[0] == -8.0 && row[16] == 7.0
+}
+
+test "mxfp4 scale and nibble planes" {
+    let b: Vec<u8> = [127, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let row = dequant_block(basalt.core.DType.MXFP4, b.view_of())?
+    assert row[0] == 0.5 && row[16] == 1.0
+}

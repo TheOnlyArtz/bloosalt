@@ -1,0 +1,67 @@
+namespace basalt.program.cli
+
+@derive(Copy, Eq)
+pub enum AutoAffinity { Auto, PCores, All }
+@derive(Copy, Eq)
+pub enum AutoSource { Auto, Given }
+pub struct AutoGiven {
+    pub peer_exclusive: bool, pub peer_exclusive_value: bool,
+    pub resident: bool, pub resident_gb: f64,
+    pub pool_affinity: bool, pub pool_affinity_value: AutoAffinity,
+    pub pool_workers: bool, pub pool_workers_value: i32
+}
+pub struct AutoInputs {
+    pub given: AutoGiven, pub peer: bool, pub serve: bool,
+    pub ram_available: u64, pub floor_bytes: u64,
+    pub complement_full: u64, pub complement_peer_excl: u64,
+    pub extra_full: u64, pub extra_peer_excl: u64,
+    pub file_cache: u64, pub worker_cores: i32, pub p_cores: i32,
+    pub e_cores: i32, pub hybrid: bool, pub cpu_quota: i32
+}
+pub struct AutoPlan {
+    pub peer_exclusive: bool, pub peer_exclusive_src: AutoSource,
+    pub resident_gb: f64, pub resident_bytes: u64, pub resident_src: AutoSource,
+    pub pool_affinity: AutoAffinity, pub pool_affinity_src: AutoSource,
+    pub pool_workers: i32, pub pool_workers_src: AutoSource
+}
+priv fn fits(in_: AutoInputs, complement: u64) -> bool {
+    in_.ram_available >= in_.floor_bytes && complement <= in_.ram_available - in_.floor_bytes
+}
+pub fn affinity_name(a: AutoAffinity) -> str {
+    match a { .All => "all", .Auto => "auto", .PCores => "p-cores" }
+}
+/// Hybrid defaults to performance cores. A process quota always caps the chosen count.
+pub fn auto_pool_workers(in_: AutoInputs, affinity: AutoAffinity) -> i32 {
+    let n = if affinity == .All || !in_.hybrid || in_.p_cores <= 0 { in_.worker_cores } else { in_.p_cores }
+    let limited = if in_.cpu_quota > 0 && in_.cpu_quota < n { in_.cpu_quota } else { n }
+    if limited < 1 { 1 } else { limited }
+}
+/// Keep a conservative file cache floor alongside expert residency. Never wrap byte arithmetic.
+pub fn choose_auto(in_: AutoInputs) -> AutoPlan {
+    let peer = if in_.given.peer_exclusive { in_.given.peer_exclusive_value }
+        else { in_.peer && in_.serve && !fits(in_, in_.complement_full) && fits(in_, in_.complement_peer_excl) }
+    let complement = if peer { in_.complement_peer_excl } else { in_.complement_full }
+    let extra = if peer { in_.extra_peer_excl } else { in_.extra_full }
+    let reserve = if in_.ram_available > in_.floor_bytes { in_.ram_available - in_.floor_bytes } else { 0u64 }
+    let cache = if in_.file_cache < reserve { in_.file_cache } else { reserve }
+    let room = reserve - cache
+    let cap = complement.saturating_add(extra)
+    let auto_bytes = if room < cap { room } else { cap }
+    let bytes = if in_.given.resident {
+        if in_.given.resident_gb <= 0.0 { 0u64 } else { (in_.given.resident_gb * 1073741824.0).to_u64() }
+    } else { auto_bytes }
+    let affinity = if in_.given.pool_affinity { in_.given.pool_affinity_value } else { AutoAffinity.Auto }
+    let workers = if in_.given.pool_workers && in_.given.pool_workers_value > 0 {
+        in_.given.pool_workers_value
+    } else { auto_pool_workers(in_, affinity) }
+    AutoPlan {
+        peer_exclusive: peer,
+        peer_exclusive_src: if in_.given.peer_exclusive { .Given } else { .Auto },
+        resident_gb: bytes.to_f64() / 1073741824.0, resident_bytes: bytes,
+        resident_src: if in_.given.resident { .Given } else { .Auto },
+        pool_affinity: affinity,
+        pool_affinity_src: if in_.given.pool_affinity { .Given } else { .Auto },
+        pool_workers: workers,
+        pool_workers_src: if in_.given.pool_workers && in_.given.pool_workers_value > 0 { .Given } else { .Auto }
+    }
+}

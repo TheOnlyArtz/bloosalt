@@ -1,0 +1,67 @@
+namespace basalt.models.qwen35
+
+/// GGUF-axis matrix contract: dims[0] is input width, dims[1] is output width.
+pub struct LinearShape { pub name: str, pub rows: i64, pub columns: i64 }
+
+/// The common feed-forward paths also serve as the shared expert in a MoE layer.
+pub fn feed_forward(g: Geometry, prefix: str) -> Vec<LinearShape> {
+    let shapes: Vec<LinearShape> = []
+    let shared = if g.arch == "qwen35moe" { "_shexp" } else { "" }
+    shapes.push(LinearShape { name: "$prefix.ffn_gate$shared", rows: g.feed_forward, columns: g.hidden })
+    shapes.push(LinearShape { name: "$prefix.ffn_up$shared", rows: g.feed_forward, columns: g.hidden })
+    shapes.push(LinearShape { name: "$prefix.ffn_down$shared", rows: g.hidden, columns: g.feed_forward })
+    shapes
+}
+
+/// The qwen35 adapter loads both q and the separately projected q-gate in
+/// attn_q's 2*AQ rows; k and v are not concatenated for attention layers.
+pub fn layer_linears(g: Geometry, layer: i64) -> Vec<LinearShape> fails { basalt.core.EngineError } {
+    if layer < 0 || layer >= g.layers || layer.to_u64() >= g.kinds.len() {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 layer", message: "layer outside the geometry" }
+    }
+    let prefix = "blk.$layer"
+    let shapes: Vec<LinearShape> = []
+    if g.kinds[layer.to_u64()] == .Gdn {
+        let channels = (2 * g.gdn_k_heads + g.gdn_v_heads) * g.gdn_state
+        let value = g.gdn_v_heads * g.gdn_state
+        shapes.push(LinearShape { name: "$prefix.attn_qkv", rows: channels, columns: g.hidden })
+        shapes.push(LinearShape { name: "$prefix.attn_gate", rows: value, columns: g.hidden })
+        shapes.push(LinearShape { name: "$prefix.ssm_out", rows: g.hidden, columns: value })
+    } else {
+        let q = g.heads * g.head_width
+        let kv = g.kv_heads * g.head_width
+        shapes.push(LinearShape { name: "$prefix.attn_q", rows: 2 * q, columns: g.hidden })
+        shapes.push(LinearShape { name: "$prefix.attn_k", rows: kv, columns: g.hidden })
+        shapes.push(LinearShape { name: "$prefix.attn_v", rows: kv, columns: g.hidden })
+        shapes.push(LinearShape { name: "$prefix.attn_output", rows: g.hidden, columns: q })
+    }
+    let ffn = feed_forward(g, prefix)
+    for shape in move ffn { shapes.push(shape) }
+    shapes
+}
+
+/// Return required per-layer scalar/vector tensor names (norms, GDN state,
+/// convolution and the MoE router) in addition to the projection matrices.
+pub fn layer_auxiliary(g: Geometry, layer: i64) -> Vec<str> fails { basalt.core.EngineError } {
+    if layer < 0 || layer >= g.layers || layer.to_u64() >= g.kinds.len() {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 layer", message: "layer outside the geometry" }
+    }
+    let p = "blk.$layer"
+    let names: Vec<str> = ["$p.attn_norm.weight", "$p.post_attention_norm.weight"]
+    if g.kinds[layer.to_u64()] == .Gdn {
+        names.push("$p.ssm_alpha.weight")
+        names.push("$p.ssm_beta.weight")
+        names.push("$p.ssm_dt.bias")
+        names.push("$p.ssm_a")
+        names.push("$p.ssm_conv1d.weight")
+        names.push("$p.ssm_norm.weight")
+    } else {
+        names.push("$p.attn_q_norm.weight")
+        names.push("$p.attn_k_norm.weight")
+    }
+    if g.arch == "qwen35moe" {
+        names.push("$p.ffn_gate_inp.weight")
+        names.push("$p.ffn_gate_inp_shexp.weight")
+    }
+    names
+}

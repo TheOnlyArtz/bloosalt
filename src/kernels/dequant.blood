@@ -1,0 +1,168 @@
+namespace basalt.kernels
+
+/// Exact scalar bit conversion, including subnormals and signed zero.
+pub fn fp16(bits: u16) -> f32 {
+    let sign: u32 = (bits.to_u32() & 0x8000) << 16
+    let mant: u32 = bits.to_u32() & 1023
+    let exp: u32 = (bits.to_u32() >> 10) & 31
+    if exp == 0 {
+        if mant == 0 { return std.f32.from_bits(sign) }
+        let m = mant
+        let e: u32 = 113
+        while m & 1024 == 0 { m <<= 1
+            e -= 1 }
+        std.f32.from_bits(sign | (e << 23) | ((m & 1023) << 13))
+    } else if exp == 31 {
+        std.f32.from_bits(sign | 0x7f800000 | (mant << 13))
+    } else {
+        std.f32.from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+pub fn bf16(bits: u16) -> f32 { std.f32.from_bits(bits.to_u32() << 16) }
+
+pub fn fp8_e4m3(b: u8) -> f32 {
+    let e = (b >> 3) & 15
+    let m = b & 7
+    if e == 15 && m == 7 { return 0.0 }
+    let magnitude: f32 = if e == 0 { m.to_f32() * (1.0 / 512.0) } else { (1.0 + m.to_f32() / 8.0) * std.f32.exp2(e.to_f32() - 7.0) }
+    if b & 128 != 0 { -magnitude } else { magnitude }
+}
+
+pub fn fp8_e5m2(b: u8) -> f32 {
+    let e = (b >> 2) & 31
+    let m = b & 3
+    let bits: u32 = (b.to_u32() & 128) << 24
+    if e == 31 { return std.f32.from_bits(bits | 0x7f800000 | (m.to_u32() << 21)) }
+    let value: f32 = if e == 0 { m.to_f32() * std.f32.exp2(-16.0) } else { (1.0 + m.to_f32() / 4.0) * std.f32.exp2(e.to_f32() - 15.0) }
+    if bits != 0 { -value } else { value }
+}
+
+pub fn ue8m0(b: u8) -> f32 {
+    if b == 255 { return 0.0 }
+    if b == 0 { return std.f32.from_bits(0x00400000) }
+    std.f32.from_bits(b.to_u32() << 23)
+}
+
+pub fn ue4m3_half(b: u8) -> f32 {
+    let x = b & 127
+    if x == 0 || x == 127 { return 0.0 }
+    fp8_e4m3(x) * 0.5
+}
+
+priv fn half_at(bytes: [u8], at: u64) -> f32 {
+    fp16(bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8))
+}
+
+priv fn signed(b: u8) -> i32 { if b < 128 { b.to_i32() } else { b.to_i32() - 256 } }
+
+priv fn fp4(code: u8) -> f32 {
+    let table: Vec<f32> = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0]
+    let v = table[(code & 7).to_u64()]
+    if code & 8 != 0 { -v } else { v }
+}
+
+priv fn iq4(code: u8) -> f32 {
+    let table: Vec<f32> = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0]
+    table[code.to_u64()]
+}
+
+priv fn scale_k(b: [u8], j: u64) -> (f32, f32) {
+    if j < 4 { ((b[4 + j] & 63).to_f32(), (b[8 + j] & 63).to_f32()) }
+    else {
+        let sc = (b[8 + j] & 15) | ((b[j] >> 6) << 4)
+        let mn = (b[8 + j] >> 4) | ((b[4 + j] >> 6) << 4)
+        (sc.to_f32(), mn.to_f32())
+    }
+}
+
+/// Decode a single complete GGML/Basalt block; unknown formats fail closed.
+pub fn dequant_block(dtype: basalt.core.DType, b: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = dtype.block()
+    if b.len() != g.bytes { fail basalt.core.EngineError.Malformed { area: "quant", message: "truncated or oversized block" } }
+    let out: Vec<f32> = []
+    for _ in 0..g.elements { out.push(0.0) }
+    match dtype {
+        .F32 => { for j in 0..g.elements { let k = j * 4
+            let bits = b[k].to_u32() | (b[k + 1].to_u32() << 8) | (b[k + 2].to_u32() << 16) | (b[k + 3].to_u32() << 24)
+            out[j] = std.f32.from_bits(bits) } }
+        .F16 => { for j in 0..g.elements { out[j] = half_at(b, 2 * j) } }
+        .BF16 => { for j in 0..g.elements { out[j] = bf16(b[2 * j].to_u16() | (b[2 * j + 1].to_u16() << 8)) } }
+        .F8_E4M3 => { for j in 0..g.elements { out[j] = fp8_e4m3(b[j]) } }
+        .I8 => { for j in 0..g.elements { out[j] = signed(b[j]).to_f32() } }
+        .Q2_0 => { let d = half_at(b, 0)
+            for j in 0..64 { out[j] = (((b[2 + j / 4] >> ((j % 4) * 2).to_u8()) & 3).to_i32() - 1).to_f32() * d } }
+        .Q8_0 => { let d = half_at(b, 0)
+            for j in 0..32 { out[j] = signed(b[2 + j]).to_f32() * d } }
+        .Q4_0 | .Q4_1 | .Q5_0 | .Q5_1 | .IQ4_NL => {
+            let d = half_at(b, 0)
+            let offset: u64 = if dtype is .Q5_1 { 8 } else if dtype is .Q5_0 { 6 } else if dtype is .Q4_1 { 4 } else { 2 }
+            let base: f32 = if dtype is .Q4_1 || dtype is .Q5_1 { half_at(b, 2) } else { 0.0 }
+            for j in 0..32 {
+                let byte = b[offset + j % 16]
+                let nibble: u8 = if j < 16 { byte & 15 } else { byte >> 4 }
+                let high: i32 = if dtype is .Q5_0 || dtype is .Q5_1 { ((b[(if dtype is .Q5_1 { 4 } else { 2 }) + j / 8] >> (j % 8).to_u8()) & 1).to_i32() * 16 } else { 0 }
+                out[j] = if dtype is .IQ4_NL { d * iq4(nibble) } else { d * (nibble.to_i32() + high - (if dtype is .Q4_0 { 8 } else if dtype is .Q5_0 { 16 } else { 0 })).to_f32() + base }
+            }
+        }
+        .Q4_K | .Q5_K => {
+            let d = half_at(b, 0)
+            let mn = half_at(b, 2)
+            let qoff: u64 = if dtype is .Q5_K { 48 } else { 16 }
+            for j in 0..256 {
+                let group = j / 64
+                let sc = scale_k(b, group * 2 + (j % 64) / 32)
+                let q = b[qoff + group * 32 + j % 32]
+                let nib: u8 = if j % 64 < 32 { q & 15 } else { q >> 4 }
+                let high: u8 = if dtype is .Q5_K { (b[16 + j % 32] >> (group * 2 + (j % 64) / 32).to_u8()) & 1 } else { 0 }
+                out[j] = d * sc.0 * (nib.to_f32() + high.to_f32() * 16.0) - mn * sc.1
+            }
+        }
+        .Q6_K => {
+            let d = half_at(b, 208)
+            for j in 0..256 {
+                let half = j / 128
+                let lane = j % 32
+                let part = (j % 128) / 32
+                let low = b[half * 64 + lane + (part % 2) * 32]
+                let nib = if part < 2 { low & 15 } else { low >> 4 }
+                let upper = (b[128 + half * 32 + lane] >> (part * 2).to_u8()) & 3
+                out[j] = d * signed(b[192 + half * 8 + lane / 16 + part * 2]).to_f32() * ((nib | (upper << 4)).to_i32() - 32).to_f32()
+            }
+        }
+        .IQ4_XS => {
+            let d = half_at(b, 0)
+            let sh = b[2].to_u16() | (b[3].to_u16() << 8)
+            for j in 0..256 {
+                let group = j / 32
+                let sc = ((b[4 + group / 2] >> ((group % 2) * 4).to_u8()) & 15).to_i32() + (((sh >> (group * 2).to_u16()) & 3).to_i32() * 16) - 32
+                let q = b[8 + group * 16 + j % 16]
+                let code = if j % 32 < 16 { q & 15 } else { q >> 4 }
+                out[j] = d * sc.to_f32() * iq4(code)
+            }
+        }
+        .NVFP4 | .MXFP4 => {
+            for j in 0..g.elements {
+                let group = if dtype is .NVFP4 { j / 16 } else { 0 }
+                let idx = if dtype is .NVFP4 { 4 + group * 8 + j % 8 } else { 1 + j % 16 }
+                let code = if (if dtype is .NVFP4 { j % 16 < 8 } else { j < 16 }) { b[idx] & 15 } else { b[idx] >> 4 }
+                let scale = if dtype is .NVFP4 { ue4m3_half(b[group]) } else { if b[0] < 2 { std.f32.from_bits(0x00200000u32 << b[0].to_u32()) } else { std.f32.from_bits((b[0].to_u32() - 1) << 23) } }
+                out[j] = fp4(code) * scale
+            }
+        }
+        .MXFP8 => { for j in 0..128 { out[j] = ue8m0(b[j / 32]) * fp8_e4m3(b[4 + j]) } }
+        _ => { fail basalt.core.EngineError.Unsupported { feature: "quant block decoder for this dtype" } }
+    }
+    out
+}
+
+pub fn dequantize(dtype: basalt.core.DType, bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = dtype.block()
+    if g.bytes == 0 || bytes.len() % g.bytes != 0 { fail basalt.core.EngineError.Malformed { area: "quant", message: "nonintegral block count" } }
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / g.bytes {
+        let block = dequant_block(dtype, bytes[i * g.bytes..(i + 1) * g.bytes])?
+        for v in block { out.push(v) }
+    }
+    out
+}

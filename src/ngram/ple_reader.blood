@@ -1,0 +1,89 @@
+namespace basalt.ngram
+
+@derive(Copy, Eq)
+pub enum IoMode { Direct, Ram }
+
+pub struct ReaderStats { pub requests: u64, pub cache_hits: u64, pub dedup_rows: u64, pub reads: u64, pub bytes: u64 }
+
+pub struct PleReader {
+    pub mode: IoMode
+    pub table: Vec<u8>
+    pub table_offset: u64
+    pub n_rows: u64
+    pub row_bytes: u64
+    pub cache_keys: Vec<u64>
+    pub cache_rows: Vec<Vec<u8>>
+    pub next: u64
+    pub stats: ReaderStats
+}
+
+/// A bounded, synchronous CPU reader; the direct mode counts one page read per unique page.
+/// `file` is the validated pack bytes, so the artifact layer owns actual OS reads.
+pub fn open(file: [u8], offset: u64, n_rows: u64, row_bytes: u64, cache_rows: u64, mode: IoMode) -> PleReader fails { basalt.core.EngineError } {
+    if row_bytes == 0 || row_bytes > 4096 || n_rows > (18446744073709551615 - offset) / row_bytes {
+        fail basalt.core.EngineError.Overflow { operation: "PLE table span" }
+    }
+    let end = offset + n_rows * row_bytes
+    if end > file.len() { fail basalt.core.EngineError.Malformed { area: "PLE", message: "table exceeds pack" } }
+    let table: Vec<u8> = []
+    for i in offset..end { table.push(file[i]) }
+    let keys: Vec<u64> = []
+    let rows: Vec<Vec<u8>> = []
+    for _i in 0..cache_rows {
+        keys.push(18446744073709551615)
+        rows.push([])
+    }
+    PleReader { mode, table, table_offset: offset, n_rows, row_bytes, cache_keys: keys, cache_rows: rows, next: 0,
+        stats: ReaderStats { requests: 0, cache_hits: 0, dedup_rows: 0, reads: 0, bytes: 0 } }
+}
+
+/// Return zero for invalid rows as the mapped Basalt reader does. Page crossings count both pages.
+pub fn PleReader.read_rows(mut reader: PleReader, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pages: Vec<u64> = []
+    for id in ids {
+        reader.stats.requests += 1
+        let row = id.to_u64()
+        if row >= reader.n_rows {
+            for _j in 0..reader.row_bytes { out.push(0) }
+            continue
+        }
+        let found = false
+        for i in 0..reader.cache_keys.len() {
+            if reader.cache_keys[i] == row {
+                reader.stats.cache_hits += 1
+                for b in reader.cache_rows[i] { out.push(b) }
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        let start = row * reader.row_bytes
+        let first = (reader.table_offset + start) / 4096
+        let last = (reader.table_offset + start + reader.row_bytes - 1) / 4096
+        if reader.mode is .Direct {
+            for page in first..last + 1 {
+                let seen = false
+                for old in pages { if old == page { seen = true; break } }
+                if seen { reader.stats.dedup_rows += 1 } else {
+                    pages.push(page)
+                    reader.stats.reads += 1
+                    reader.stats.bytes += 4096
+                }
+            }
+        }
+        let value: Vec<u8> = []
+        for j in 0..reader.row_bytes {
+            let b = reader.table[start + j]
+            out.push(b)
+            value.push(b)
+        }
+        if reader.cache_keys.len() > 0 {
+            let slot = reader.next % reader.cache_keys.len()
+            reader.cache_keys[slot] = row
+            reader.cache_rows[slot] = value
+            reader.next += 1
+        }
+    }
+    out
+}

@@ -1,0 +1,128 @@
+namespace basalt.model
+
+@derive(Copy, Eq)
+pub enum ShareUse { Stages, Split }
+pub struct Shares { pub of: Vec<f64>, pub from: str }
+pub struct SplitSpec { pub layer: Vec<u64>, pub fixed: Vec<u64>, pub room: Vec<u64> }
+pub struct SplitCut { pub first: Vec<i32>, pub need: Vec<u64>, pub error: str }
+
+pub fn shares_for(cards: basalt.core.GpuCards, use: ShareUse) -> Shares {
+    let n = cards.cards.len()
+    if n == cards.given.len() && n > 0 { return Shares { of: cards.given.clone(), from: "gpu-share" } }
+    let weights: Vec<f64> = []
+    let sum = 0.0
+    let known = n > 0
+    for card in cards.cards {
+        let w = if use == .Stages { card.bandwidth } else { card.free.to_f64() }
+        weights.push(w)
+        sum += w
+        if w <= 0.0 { known = false }
+    }
+    let shares: Vec<f64> = []
+    for w in weights {
+        shares.push(if known { w / sum } else { 1.0 / n.to_f64() })
+    }
+    Shares { of: shares, from: if !known { "equal" } else if use == .Stages { "bandwidth" } else { "free VRAM" } }
+}
+pub fn peer_shares(cards: basalt.core.GpuCards, use: ShareUse) -> Vec<f64> {
+    let s = shares_for(cards, use)
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for i in 1..s.of.len() { sum += s.of[i] }
+    if sum <= 0.0 { return out }
+    for i in 1..s.of.len() { out.push(s.of[i] / sum) }
+    out
+}
+pub fn stage_cuts(cards: basalt.core.GpuCards, layers: i32, lo: i32) -> Vec<i32> {
+    let first: Vec<i32> = []
+    let n = cards.cards.len()
+    for _ in 0..n { first.push(0) }
+    if n < 2 { return first }
+    let shares = shares_for(cards, .Stages)
+    let cum = 0.0
+    for i in 1..n {
+        cum += shares.of[i - 1]
+        let floor = std.num.clamp(first[i - 1] + 1, 1, layers)
+        let floor = if i == 1 { std.num.clamp(lo, floor, layers) } else { floor }
+        let ceil = layers - (n - i).to_i32()
+        let rounded = std.f64.round(cum * layers.to_f64()).to_i32()
+        first[i] = std.num.clamp(rounded, floor, std.num.clamp(ceil, floor, layers))
+    }
+    first
+}
+/// Peer placement is weighted least-used-first; peers which cannot fit the next expert close.
+pub fn deal_experts(bytes: [u64], room: [u64], shares: [f64]) -> Vec<i32> {
+    let owner: Vec<i32> = []
+    let used: Vec<u64> = []
+    let taken: Vec<u64> = []
+    let open: Vec<bool> = []
+    for _ in bytes { owner.push(-1) }
+    for _ in room { used.push(0); taken.push(0); open.push(true) }
+    for i in 0..bytes.len() {
+        loop {
+            let best = -1i32
+            let best_load = 0.0
+            for j in 0..room.len() {
+                if !open[j] { continue }
+                let share = if j < shares.len() && shares[j] > 0.0 { shares[j] } else { 1.0 / room.len().to_f64() }
+                let load = taken[j].to_f64() / share
+                if best < 0 || load < best_load { best = j.to_i32(); best_load = load }
+            }
+            if best < 0 { return owner }
+            let b = best.to_u64()
+            if bytes[i] > room[b] - used[b] { open[b] = false; continue }
+            owner[i] = best
+            used[b] += bytes[i]
+            taken[b] += 1
+            break
+        }
+    }
+    owner
+}
+/// Fixed and per-layer bytes are included in each card's capacity check.
+pub fn split_cut(cards: basalt.core.GpuCards, spec: SplitSpec) -> SplitCut {
+    let n = cards.cards.len()
+    let layers = spec.layer.len()
+    let first: Vec<i32> = []
+    let need: Vec<u64> = []
+    if n < 2 || layers < n || spec.room.len() < n {
+        return SplitCut { first, need, error: "gpu-mode split: need at least two cards and one layer per card" }
+    }
+    for _ in 0..n { first.push(0) }
+    let prefix: Vec<u64> = [0]
+    for size in spec.layer { prefix.push(prefix[prefix.len() - 1] + size) }
+    let sh = shares_for(cards, .Split)
+    if cards.diag_cut > 0 {
+        if n != 2 || cards.diag_cut.to_u64() >= layers {
+            return SplitCut { first, need, error: "--diag-gpu-cut requires two cards and an interior layer" }
+        }
+        first[1] = cards.diag_cut
+    } else {
+        let total = prefix[layers]
+        for fixed in spec.fixed { total += fixed }
+        let want = 0.0
+        let fixed_upto = 0u64
+        for i in 0..n - 1 {
+            want += sh.of[i] * total.to_f64()
+            if i < spec.fixed.len() { fixed_upto += spec.fixed[i] }
+            let best = first[i]
+            let distance = -1.0
+            for boundary in first[i].to_u64()..layers + 1 {
+                let off = std.f64.abs((fixed_upto + prefix[boundary]).to_f64() - want)
+                if distance < 0.0 || off < distance { best = boundary.to_i32(); distance = off }
+            }
+            if best <= first[i] || best.to_u64() >= layers {
+                return SplitCut { first, need, error: "gpu-mode split: card share is less than a layer" }
+            }
+            first[i + 1] = best
+        }
+    }
+    for i in 0..n {
+        let end = if i + 1 < n { first[i + 1].to_u64() } else { layers }
+        let fixed = if i < spec.fixed.len() { spec.fixed[i] } else { 0 }
+        let bytes = fixed + prefix[end] - prefix[first[i].to_u64()]
+        need.push(bytes)
+        if bytes > spec.room[i] { return SplitCut { first, need, error: "gpu-mode split: layer share exceeds free VRAM" } }
+    }
+    SplitCut { first, need, error: "" }
+}

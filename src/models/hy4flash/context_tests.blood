@@ -1,0 +1,14 @@
+namespace basalt.models.hy4flash
+
+test "Hy4 sparse fp16 cache includes one pooled key beyond the last complete group" {
+    assert sparse_cache_bytes(4, 12, false)? == 12 * (4 * 1152 + 2 * 256)
+}
+test "Hy4 sparse fp8 row retains BF16 rotary and four float scales" {
+    assert sparse_cache_bytes(4, 1, true)? == 4 * 656 + 2 * 256
+}
+test "Hy4 indexed layers have eleven stride-four layers after the first" {
+    let count: i32 = 0
+    for i in 0..42 { if indexed_layer(i) { count += 1 } }
+    assert count == 12
+}
+test "Hy4 indexer stops at 512 groups" { assert index_groups(8192) == 512 }

@@ -1,0 +1,15 @@
+namespace basalt.model
+
+test "peer allocation closes full cards rather than overcommitting" {
+    let bytes: Vec<u64> = [8, 8, 8]
+    let room: Vec<u64> = [8, 16]
+    let shares: Vec<f64> = [0.5, 0.5]
+    let owners = deal_experts(bytes.view_of(), room.view_of(), shares.view_of())
+    assert owners.len() == 3
+    assert owners[0] == 0
+    assert owners[1] == 1 && owners[2] == 1
+}
+test "stage timing grows with verification chunks" {
+    let t = stage_tuner(16, 8, 1, true)
+    assert read_ms(t, 8, 1.0, 1.0, 5) > read_ms(t, 8, 1.0, 1.0, 4)
+}

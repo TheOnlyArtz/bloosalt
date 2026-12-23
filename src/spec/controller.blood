@@ -1,0 +1,89 @@
+namespace basalt.spec
+
+/// Basalt's measured verification cost curve, indexed by number of draft tokens.
+pub struct CostModel {
+    pub dense_ms: f64, pub dense_ratio: Vec<f64>, pub cpu_all_miss_ms: f64,
+    pub hit_rate: f64, pub distinct_ratio: Vec<f64>, pub extra_use_cost: f64,
+    pub sync_ms: f64, pub mtp_draft_ms: f64, pub lookup_draft_ms: f64
+}
+pub fn default_cost() -> CostModel {
+    CostModel {
+        dense_ms: 11.0, dense_ratio: [1.0, 1.05, 1.3, 1.45, 1.85, 2.2, 2.6, 3.0, 3.3],
+        cpu_all_miss_ms: 15.8, hit_rate: 0.55,
+        distinct_ratio: [1.0, 1.70, 2.31, 2.88, 3.40, 3.89, 4.35, 4.80, 5.2],
+        extra_use_cost: 0.25, sync_ms: 2.4, mtp_draft_ms: 1.2, lookup_draft_ms: 0.01
+    }
+}
+pub fn step_ms(c: CostModel, k: i32, mtp: bool) -> f64 {
+    let n = std.num.clamp(k + 1, 1, 9)
+    let i = (n - 1).to_u64()
+    let u = c.distinct_ratio[i]
+    let cpu = (1.0 - c.hit_rate) * c.cpu_all_miss_ms * u * (1.0 + c.extra_use_cost * (n.to_f64() / u - 1.0))
+    let draft = if mtp { c.mtp_draft_ms } else { c.lookup_draft_ms }
+    c.dense_ms * c.dense_ratio[i] + cpu + c.sync_ms + k.to_f64() * draft
+}
+@derive(Copy, Eq)
+pub enum Source { None, Lookup, Mtp }
+@derive(Copy)
+pub struct Choice { pub source: Source, pub k: i32, pub expected_tokens: f64, pub tokens_per_ms: f64 }
+pub struct Controller { pub cost: CostModel, pub min_gain: f64, pub ema: f64, pub mtp: Vec<f64>, pub lookup: Vec<f64> }
+pub fn controller(cost: CostModel, min_gain: f64, ema: f64) -> Controller {
+    Controller { cost, min_gain, ema, mtp: [0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86, 0.86], lookup: [0.35, 0.6, 0.8, 0.92] }
+}
+priv fn bucket(n: i32) -> u64 {
+    if n >= 16 { 3 } else if n >= 8 { 2 } else if n >= 5 { 1 } else { 0 }
+}
+pub fn choose(c: Controller, available: i32, matched: i32, mtp_ready: bool) -> Choice {
+    let baseline = 1.0 / step_ms(c.cost, 0, false)
+    let best = Choice { source: .None, k: 0, expected_tokens: 1.0, tokens_per_ms: baseline }
+    let q = c.lookup[bucket(matched)]
+    let run = 1.0
+    let expected = 1.0
+    for i in 0..std.num.clamp(available, 0, 8) {
+        run *= q
+        expected += run
+        let k = i + 1
+        let rate = expected / step_ms(c.cost, k, false)
+        if rate > best.tokens_per_ms {
+            best = Choice { source: .Lookup, k, expected_tokens: expected, tokens_per_ms: rate }
+        }
+    }
+    if mtp_ready {
+        run = 1.0
+        expected = 1.0
+        for i in 0..8 {
+            run *= c.mtp[i.to_u64()]
+            expected += run
+            let k = i + 1
+            let rate = expected / step_ms(c.cost, k, true)
+            if rate > best.tokens_per_ms {
+                best = Choice { source: .Mtp, k, expected_tokens: expected, tokens_per_ms: rate }
+            }
+        }
+    }
+    if best.source != .None && best.tokens_per_ms < baseline * (1.0 + c.min_gain) {
+        return Choice { source: .None, k: 0, expected_tokens: 1.0, tokens_per_ms: baseline }
+    }
+    best
+}
+pub fn observe(mut c: Controller, choice: Choice, accepted: i32, matched: i32) {
+    if choice.source == .None || choice.k <= 0 { return }
+    let n = std.num.clamp(accepted, 0, choice.k)
+    let seen = std.num.clamp(n + 1, 0, choice.k)
+    for i in 0..seen {
+        let hit = if i < n { 1.0 } else { 0.0 }
+        if choice.source == .Mtp {
+            let at = i.to_u64()
+            c.mtp[at] += c.ema * (hit - c.mtp[at])
+        } else {
+            let at = bucket(matched)
+            c.lookup[at] += c.ema * (hit - c.lookup[at])
+        }
+    }
+    if choice.source == .Mtp && n == choice.k && n < 8 {
+        for i in n..8 {
+            let at = i.to_u64()
+            c.mtp[at] += c.ema * (c.mtp[(n - 1).to_u64()] - c.mtp[at])
+        }
+    }
+}

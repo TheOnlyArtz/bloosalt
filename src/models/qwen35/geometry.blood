@@ -1,0 +1,149 @@
+namespace basalt.models.qwen35
+
+/// Exact GGUF architecture names, not the marketing names in the CLI.
+@derive(Copy, Eq)
+pub enum Mixer { Gdn, Attention }
+
+pub struct Geometry {
+    pub arch: str
+    pub layers: i64
+    pub hidden: i64
+    pub feed_forward: i64
+    pub experts: i64
+    pub selected: i64
+    pub expert_width: i64
+    pub heads: i64
+    pub kv_heads: i64
+    pub head_width: i64
+    pub rotary_width: i64
+    pub context: i64
+    pub gdn_state: i64
+    pub gdn_k_heads: i64
+    pub gdn_v_heads: i64
+    pub convolution: i64
+    pub interval: i64
+    pub kinds: Vec<Mixer>
+    pub rope_axes: Vec<i32>
+}
+
+/// The adapter's fallback when attention.recurrent_layers is absent.
+pub fn layer_kind(index: i64, interval: i64) -> Mixer {
+    if interval > 0 && (index + 1) % interval == 0 { .Attention } else { .Gdn }
+}
+
+/// Qwen's interleaved M-RoPE section layout, rather than three contiguous bands.
+pub fn rope_axes(rotary_width: i64, temporal: i64, height: i64, width: i64) -> Vec<i32> fails { basalt.core.EngineError } {
+    if rotary_width <= 0 || rotary_width % 2 != 0 || rotary_width > 128 || temporal < 0 || height < 0 || width < 0 || temporal + height + width != rotary_width / 2 {
+        fail basalt.core.EngineError.Malformed { area: "qwen35.rope.dimension_sections", message: "sections do not cover the rotary width" }
+    }
+    let axes: Vec<i32> = []
+    for i in 0..rotary_width / 2 {
+        let axis: i32 = if i % 3 == 1 && i < 3 * height { 1 } else if i % 3 == 2 && i < 3 * width { 2 } else { 0 }
+        axes.push(axis)
+    }
+    axes
+}
+
+/// Structural constraints from dense::Geometry::check and the qwen35 metadata adapter.
+pub fn validate(g: Geometry) fails { basalt.core.EngineError } {
+    if g.arch != "qwen35" && g.arch != "qwen35moe" {
+        fail basalt.core.EngineError.Unsupported { feature: "qwen35 architecture" }
+    }
+    if g.layers <= 0 || g.layers > 512 || g.kinds.len() != g.layers.to_u64() || g.hidden <= 0 || g.feed_forward <= 0 || g.hidden % 256 != 0 || g.feed_forward % 256 != 0 {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 geometry", message: "layers or 256-value widths invalid" }
+    }
+    if g.context <= 0 || g.heads <= 0 || g.kv_heads <= 0 || g.heads % g.kv_heads != 0 || g.head_width != 256 || g.rotary_width <= 0 || g.rotary_width > 128 || g.rotary_width % 2 != 0 || g.rope_axes.len() != (g.rotary_width / 2).to_u64() {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 attention", message: "unsupported head, rotary, or context geometry" }
+    }
+    if g.gdn_state <= 0 || g.gdn_k_heads <= 0 || g.gdn_v_heads <= 0 || g.convolution <= 0 || g.interval <= 0 {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 GDN", message: "missing recurrent geometry" }
+    }
+    if g.arch == "qwen35moe" {
+        if g.experts <= 0 || g.experts > 512 || g.selected <= 0 || g.selected > 16 || g.selected > g.experts || g.expert_width <= 0 || g.expert_width % 64 != 0 {
+            fail basalt.core.EngineError.Malformed { area: "qwen35moe experts", message: "invalid routed expert count or width" }
+        }
+    } else if g.experts != 0 || g.selected != 0 || g.expert_width != 0 {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 dense", message: "dense layers cannot contain routed experts" }
+    }
+}
+
+/// Basalt's linear kernels accept only these three stored forms. GGML type 40 is
+/// the older blockwise NVFP4 layout, not Basalt's type 45 plane layout.
+pub fn validate_linear(name: str, dtype: basalt.core.DType, rows: i64, cols: i64, scale_elements: i64) fails { basalt.core.EngineError } {
+    if rows <= 0 || cols <= 0 {
+        fail basalt.core.EngineError.Malformed { area: name, message: "nonpositive linear dimensions" }
+    }
+    match dtype {
+        .Q8_0 => {
+            if cols % 32 != 0 || scale_elements != 0 {
+                fail basalt.core.EngineError.Malformed { area: name, message: "Q8_0 requires whole 32-value blocks and no side scale" }
+            }
+        }
+        .NVFP4_PLANES => {
+            if rows % 128 != 0 || cols % 64 != 0 || scale_elements != 1 {
+                fail basalt.core.EngineError.Malformed { area: name, message: "NVFP4 planes require 128 rows, 64-value groups, and one FP32 scale" }
+            }
+        }
+        .F8_E4M3 => {
+            if cols % 256 != 0 || (scale_elements != 1 && !(name == "output" && scale_elements == rows)) {
+                fail basalt.core.EngineError.Malformed { area: name, message: "FP8 requires 256-value rows and a matrix scale (or output row scales)" }
+            }
+        }
+        .NVFP4 => fail basalt.core.EngineError.Unsupported { feature: "old ggml NVFP4 blocks; re-convert to NVFP4_PLANES" }
+        _ => fail basalt.core.EngineError.Unsupported { feature: "qwen35 linear tensor requires Q8_0, NVFP4_PLANES or F8_E4M3" }
+    }
+}
+
+priv fn required(file: basalt.artifact.ModelFile, prefix: str, suffix: str) -> i64 fails { basalt.core.EngineError } {
+    let key = "$prefix.$suffix"
+    let value = basalt.artifact.metadata_i64(file, key) ?? 0
+    if value <= 0 {
+        fail basalt.core.EngineError.Malformed { area: key, message: "missing or zero geometry field" }
+    }
+    value
+}
+
+/// Read the scalar geometry from the validated artifact view. Section/recurrent
+/// arrays are supplied by the artifact's metadata-array reader at the integration seam.
+pub fn read_geometry(file: basalt.artifact.ModelFile, sections: Vec<i64>, recurrent: Vec<bool>) -> Geometry fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "qwen35" && arch != "qwen35moe" {
+        fail basalt.core.EngineError.Unsupported { feature: "general.architecture must be qwen35 or qwen35moe" }
+    }
+    let layers = required(file, arch, "block_count")?
+    let interval = required(file, arch, "full_attention_interval")?
+    if sections.len() != 3 || (recurrent.len() != 0 && recurrent.len() != layers.to_u64()) {
+        fail basalt.core.EngineError.Malformed { area: "qwen35 metadata arrays", message: "invalid M-RoPE sections or recurrent layer mask" }
+    }
+    let rot = required(file, arch, "rope.dimension_count")?
+    let axes = rope_axes(rot, sections[0], sections[1], sections[2])?
+    let kinds: Vec<Mixer> = []
+    for i in 0..layers {
+        if recurrent.len() > 0 {
+            kinds.push(if recurrent[i.to_u64()] { .Gdn } else { .Attention })
+        } else {
+            kinds.push(layer_kind(i, interval))
+        }
+    }
+    let moe = arch == "qwen35moe"
+    let g = Geometry {
+        arch: arch, layers: layers,
+        hidden: required(file, arch, "embedding_length")?,
+        feed_forward: required(file, arch, if moe { "expert_shared_feed_forward_length" } else { "feed_forward_length" })?,
+        experts: if moe { required(file, arch, "expert_count")? } else { 0 },
+        selected: if moe { required(file, arch, "expert_used_count")? } else { 0 },
+        expert_width: if moe { required(file, arch, "expert_feed_forward_length")? } else { 0 },
+        heads: required(file, arch, "attention.head_count")?,
+        kv_heads: required(file, arch, "attention.head_count_kv")?,
+        head_width: required(file, arch, "attention.key_length")?,
+        rotary_width: rot,
+        context: basalt.artifact.metadata_i64(file, "$arch.context_length") ?? 262144,
+        gdn_state: required(file, arch, "ssm.state_size")?,
+        gdn_k_heads: required(file, arch, "ssm.group_count")?,
+        gdn_v_heads: required(file, arch, "ssm.time_step_rank")?,
+        convolution: required(file, arch, "ssm.conv_kernel")?,
+        interval: interval, kinds: kinds, rope_axes: axes
+    }
+    validate(g)?
+    g
+}

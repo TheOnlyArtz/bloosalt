@@ -1,0 +1,12 @@
+namespace basalt.artifact
+
+test "a missing tensor reports not found" {
+    let file = ModelFile { shards: [], tensors: [], metadata: [], sections: [] }
+    let result = try { tensor(file, "missing") }
+    assert result is .Err(basalt.core.EngineError.NotFound { .. })
+}
+test "metadata returns typed values only" {
+    let file = ModelFile { shards: [], tensors: [], metadata: [Metadata { key: "general.architecture", value: .String("qwen3.5") }, Metadata { key: "split.count", value: .Unsigned(2) }], sections: [] }
+    assert metadata_string(file, "general.architecture") == .Some("qwen3.5")
+    assert metadata_i64(file, "split.count") == .Some(2)
+}

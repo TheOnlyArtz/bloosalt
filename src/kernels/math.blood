@@ -1,0 +1,136 @@
+namespace basalt.kernels
+
+pub fn matmul(a: [f32], b: [f32], rows: u64, inner: u64, cols: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if inner != 0 && (rows > a.len() / inner || cols > b.len() / inner) { fail basalt.core.EngineError.Malformed { area: "matmul", message: "matrix dimensions exceed storage" } }
+    if inner == 0 && (a.len() != 0 || b.len() != 0) { fail basalt.core.EngineError.Malformed { area: "matmul", message: "zero inner dimension has data" } }
+    if cols != 0 && rows > 18446744073709551615u64 / cols { fail basalt.core.EngineError.Overflow { operation: "matmul output" } }
+    let out: Vec<f32> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let accum: f32 = 0.0
+            for k in 0..inner { accum += a[i * inner + k] * b[k * cols + j] }
+            out.push(accum)
+        }
+    }
+    out
+}
+
+/// GGML weights are stored output-major: each contiguous row is a dot product with x.
+pub fn gemv(weight: [f32], x: [f32], rows: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let n = x.len()
+    if n == 0 || rows > weight.len() / n { fail basalt.core.EngineError.Malformed { area: "gemv", message: "weight shape" } }
+    let out: Vec<f32> = []
+    for i in 0..rows {
+        let sum: f32 = 0.0
+        for j in 0..n { sum += weight[i * n + j] * x[j] }
+        out.push(sum)
+    }
+    out
+}
+
+pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+pub fn gelu(x: f32) -> f32 { 0.5 * x * (1.0 + (0.7978845608 * (x + 0.044715 * x * x * x)).tanh()) }
+pub fn situ_glm(x: f32) -> f32 { x * (x / (1.0 + (-x).exp())).tanh() }
+
+pub fn rms_norm(x: [f32], scale: [f32], eps: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() == 0 || x.len() != scale.len() || eps <= 0.0 { fail basalt.core.EngineError.InvalidConfig { field: "rms_norm", message: "dimension or epsilon" } }
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() * v.to_f64() }
+    let inv = (sum / x.len().to_f64() + eps.to_f64()).sqrt()
+    let out: Vec<f32> = []
+    for i in 0..x.len() { out.push(x[i] * scale[i] / inv.to_f32()) }
+    out
+}
+
+pub fn layer_norm(x: [f32], scale: [f32], bias: [f32], eps: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() == 0 || x.len() != scale.len() || x.len() != bias.len() || eps <= 0.0 { fail basalt.core.EngineError.InvalidConfig { field: "layer_norm", message: "dimension or epsilon" } }
+    let mean: f64 = 0.0
+    for v in x { mean += v.to_f64() }
+    mean /= x.len().to_f64()
+    let variance: f64 = 0.0
+    for v in x {
+        let delta = v.to_f64() - mean
+        variance += delta * delta
+    }
+    let inv: f32 = (variance / x.len().to_f64() + eps.to_f64()).sqrt().to_f32()
+    let out: Vec<f32> = []
+    for i in 0..x.len() { out.push((x[i] - mean.to_f32()) / inv * scale[i] + bias[i]) }
+    out
+}
+
+pub fn softmax(logits: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if logits.len() == 0 { fail basalt.core.EngineError.InvalidConfig { field: "softmax", message: "empty row" } }
+    let maximum = logits[0]
+    for v in logits { if v > maximum { maximum = v } }
+    let out: Vec<f32> = []
+    let sum: f64 = 0.0
+    for v in logits {
+        let p = (v - maximum).exp()
+        out.push(p)
+        sum += p.to_f64()
+    }
+    if sum == 0.0 || !sum.is_finite() { fail basalt.core.EngineError.Malformed { area: "softmax", message: "no finite candidates" } }
+    for i in 0..out.len() { out[i] /= sum.to_f32() }
+    out
+}
+
+pub fn rope(x: [f32], position: u64, theta: f32, scale: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() % 2 != 0 || theta <= 0.0 || scale <= 0.0 { fail basalt.core.EngineError.InvalidConfig { field: "rope", message: "invalid geometry or scaling" } }
+    let out: Vec<f32> = []
+    for i in 0..x.len() / 2 {
+        let angle = position.to_f32() / scale * std.f32.pow(theta, -(2 * i).to_f32() / x.len().to_f32())
+        let c = angle.cos()
+        let s = angle.sin()
+        out.push(x[2 * i] * c - x[2 * i + 1] * s)
+        out.push(x[2 * i] * s + x[2 * i + 1] * c)
+    }
+    out
+}
+
+/// Query/key/value are token-major then head-major; GQA repeats KV heads without copying.
+pub fn attention(q: [f32], k: [f32], v: [f32], query_pos: u64, n_heads: u64, n_kv_heads: u64, dim: u64, value_dim: u64, window: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 || dim == 0 || q.len() != n_heads * dim || k.len() % (n_kv_heads * dim) != 0 { fail basalt.core.EngineError.InvalidConfig { field: "attention", message: "head geometry" } }
+    let tokens = k.len() / (n_kv_heads * dim)
+    if v.len() != tokens * n_kv_heads * value_dim || query_pos >= tokens { fail basalt.core.EngineError.Malformed { area: "attention", message: "KV length or position" } }
+    let out: Vec<f32> = []
+    for head in 0..n_heads {
+        let scores: Vec<f32> = []
+        let first = if window > 0 && query_pos + 1 > window { query_pos + 1 - window } else { 0 }
+        for t in first..query_pos + 1 {
+            let dot: f32 = 0.0
+            for d in 0..dim { dot += q[head * dim + d] * k[(t * n_kv_heads + head / (n_heads / n_kv_heads)) * dim + d] }
+            scores.push(dot / dim.to_f32().sqrt())
+        }
+        let weights = softmax(scores.view_of())?
+        for d in 0..value_dim {
+            let acc: f32 = 0.0
+            for t in first..query_pos + 1 { acc += weights[t - first] * v[(t * n_kv_heads + head / (n_heads / n_kv_heads)) * value_dim + d] }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+pub fn topk(scores: [f32], count: u64, renormalize: bool) -> (Vec<u64>, Vec<f32>) fails { basalt.core.EngineError } {
+    if count > scores.len() { fail basalt.core.EngineError.InvalidConfig { field: "topk", message: "count exceeds experts" } }
+    let ids: Vec<u64> = []
+    let weights: Vec<f32> = []
+    for _ in 0..count {
+        let best: Option<u64> = .None
+        for i in 0..scores.len() {
+            let used = false
+            for id in ids.view_of() { if id == i { used = true } }
+            if !used && (best is .None || scores[i] > scores[best ?? 0]) { best = .Some(i) }
+        }
+        let id = best ?? 0
+        ids.push(id)
+        weights.push(scores[id])
+    }
+    if renormalize {
+        let sum: f32 = 0.0
+        for w in weights.view_of() { sum += w }
+        if sum == 0.0 { fail basalt.core.EngineError.Malformed { area: "router", message: "zero selected weight" } }
+        for i in 0..weights.len() { weights[i] /= sum }
+    }
+    (ids, weights)
+}

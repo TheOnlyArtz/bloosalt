@@ -1,0 +1,91 @@
+namespace basalt.kernels
+
+/// Deterministic PCG-style state; use wrapping operations to reproduce draws across CPU devices.
+@derive(Copy)
+pub struct SamplerRng { pub state: u64 }
+pub fn SamplerRng.next(mut rng: SamplerRng) -> f32 {
+    rng.state = rng.state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    ((rng.state >> 40).to_f32()) / 16777216.0
+}
+
+pub fn greedy(logits: [f32]) -> u64 fails { basalt.core.EngineError } {
+    if logits.len() == 0 { fail basalt.core.EngineError.InvalidConfig { field: "sampler", message: "empty vocabulary" } }
+    let best: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+    best
+}
+
+/// Frequency, presence and sign-aware repetition penalty are applied before normalization.
+pub fn penalize(logits: [f32], history: [u64], repeat_penalty: f32, presence: f32, frequency: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if repeat_penalty <= 0.0 { fail basalt.core.EngineError.InvalidConfig { field: "repeat_penalty", message: "must be positive" } }
+    let out: Vec<f32> = []
+    for v in logits { out.push(v) }
+    let counts: Vec<u64> = []
+    for _ in logits { counts.push(0) }
+    for id in history { if id < logits.len() { counts[id] += 1 } }
+    for i in 0..out.len() {
+        if counts[i] > 0 {
+            out[i] = if out[i] < 0.0 { out[i] * repeat_penalty } else { out[i] / repeat_penalty }
+            out[i] -= presence + frequency * counts[i].to_f32()
+        }
+    }
+    out
+}
+
+/// Temperature, top-k and nucleus filtering; cumulative mass is evaluated in descending score order.
+pub fn distribution(logits: [f32], temperature: f32, top_k: u64, top_p: f32, min_p: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if temperature <= 0.0 || top_p <= 0.0 || top_p > 1.0 || min_p < 0.0 || min_p > 1.0 { fail basalt.core.EngineError.InvalidConfig { field: "sampling", message: "invalid temperature or probability" } }
+    let scaled: Vec<f32> = []
+    for v in logits { scaled.push(v / temperature) }
+    let probs = softmax(scaled.view_of())?
+    let order: Vec<u64> = []
+    for i in 0..probs.len() { order.push(i) }
+    for i in 0..order.len() {
+        let best = i
+        for j in i + 1..order.len() { if probs[order[j]] > probs[order[best]] { best = j } }
+        let tmp = order[i]
+        order[i] = order[best]
+        order[best] = tmp
+    }
+    let out: Vec<f32> = []
+    for _ in probs.view_of() { out.push(0.0) }
+    let cumulative: f32 = 0.0
+    let mass: f32 = 0.0
+    for rank in 0..order.len() {
+        let id = order[rank]
+        if (top_k == 0 || rank < top_k) && (rank == 0 || cumulative < top_p) && probs[id] >= probs[order[0]] * min_p {
+            out[id] = probs[id]
+            mass += probs[id]
+        }
+        cumulative += probs[id]
+    }
+    for i in 0..out.len() { out[i] /= mass }
+    out
+}
+
+pub fn draw(mut rng: SamplerRng, probabilities: [f32]) -> u64 fails { basalt.core.EngineError } {
+    if probabilities.len() == 0 { fail basalt.core.EngineError.InvalidConfig { field: "draw", message: "empty vocabulary" } }
+    let threshold = rng.next()
+    let running: f32 = 0.0
+    for i in 0..probabilities.len() {
+        running += probabilities[i]
+        if threshold < running { return i }
+    }
+    probabilities.len() - 1
+}
+
+/// Leviathan rejection rule: accepted draft is distributed as draft; rejected residual is max(0,target-draft).
+pub fn speculative_residual(target: [f32], draft: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if target.len() != draft.len() || target.len() == 0 { fail basalt.core.EngineError.InvalidConfig { field: "speculative", message: "distribution sizes differ" } }
+    let residual: Vec<f32> = []
+    let mass: f32 = 0.0
+    for i in 0..target.len() {
+        let delta = target[i] - draft[i]
+        let value = if delta > 0.0 { delta } else { 0.0 }
+        residual.push(value)
+        mass += value
+    }
+    if mass <= 0.0 { fail basalt.core.EngineError.Malformed { area: "speculative", message: "zero rejection residual" } }
+    for i in 0..residual.len() { residual[i] /= mass }
+    residual
+}

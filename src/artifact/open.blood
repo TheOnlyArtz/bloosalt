@@ -1,0 +1,23 @@
+namespace basalt.artifact
+
+/// Shards are supplied in order; duplicate tensor names and invalid shard headers are rejected.
+pub fn open(paths: Vec<str>) -> ModelFile needs { std.sys.Fs } fails { basalt.core.EngineError } {
+    if paths.len() == 0 { fail basalt.core.EngineError.InvalidConfig { field: "model", message: "no model paths" } }
+    let shards: Vec<Vec<u8>> = []
+    let tensors: Vec<Tensor> = []
+    let metadata: Vec<Metadata> = []
+    let sections: Vec<Section> = []
+    for path in paths {
+        let data = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail basalt.core.EngineError.Io { path: path.clone(), message: "cannot read model file" }
+        }
+        let shard = shards.len()
+        if data.len() >= 8 && data[0] == 'B' && data[1] == 'A' && data[2] == 'S' {
+            parse_pack(data, shard, mut sections, mut tensors, mut metadata)?
+        } else {
+            parse_gguf(data, shard, mut tensors, mut metadata)?
+        }
+        shards.push(data)
+    }
+    ModelFile { shards, tensors, metadata, sections }
+}

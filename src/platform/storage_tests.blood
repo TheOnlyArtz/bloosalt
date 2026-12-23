@@ -1,0 +1,9 @@
+namespace basalt.platform
+
+test "out of range reads fail before slicing" {
+    let data: Vec<u8> = [10, 20, 30]
+    assert (try { slice(data, 2, 2) }) is .Err(basalt.core.EngineError.Malformed { .. })
+}
+test "aligned allocations reject invalid alignment" {
+    assert (try { aligned(32, 3) }) is .Err(basalt.core.EngineError.InvalidConfig { .. })
+}

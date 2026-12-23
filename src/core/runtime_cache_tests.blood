@@ -1,0 +1,39 @@
+namespace basalt.core
+
+test "tier places peer before trailing RAM and file" {
+    let h = plan_homes(8, 2, 2, 2, 0)
+    assert h.main == 2
+    assert h.file == 2
+    assert place_of_rank(h, 0, 2) is .Peer
+    assert place_of_rank(h, 0, 4) is .Ram
+    assert place_of_rank(h, 0, 7) is .File
+}
+
+test "pool admission refusal leaves accounting unchanged" {
+    let pool = KvPool.new(4096)
+    assert pool.take(3000)
+    assert !pool.take(2000)
+    assert pool.taken == 3000
+    pool.give(9000)
+    assert pool.taken == 0
+}
+
+test "pooled cells round and trim as a group" {
+    let pool = KvPool.new(6000)
+    let kv = PooledKv.new()
+    kv.add(80, 100, 4096, false)?
+    assert kv.growth(1)? == 4096
+    assert kv.back(mut pool, 2)?
+    assert kv.backing() == 4096
+    assert !kv.back(mut pool, 200)?
+    assert pool.taken == 4096
+    kv.trim(mut pool, 0)?
+    assert pool.taken == 0
+}
+
+test "repeat misses and admission counters track tokens" {
+    assert repeat_miss(2, 64, 64)
+    assert !repeat_miss(2, 66, 64)
+    assert count_use(11, 12).1
+    assert bus_count(5, 1) == 3
+}

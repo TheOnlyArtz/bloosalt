@@ -1,0 +1,25 @@
+namespace basalt.platform
+
+/// Cached host file read. No direct OS APIs outside this namespace.
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { basalt.core.EngineError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail basalt.core.EngineError.Io { path: path.to_owned(), message: "file read failed" }
+    }
+}
+/// Returns a checked, independent slice so the file owner can be released safely.
+pub fn slice(data: [u8], offset: u64, bytes: u64) -> Vec<u8> fails { basalt.core.EngineError } {
+    if offset > data.len() || bytes > data.len() - offset {
+        fail basalt.core.EngineError.Malformed { area: "file", message: "range exceeds file" }
+    }
+    std.slice.to_vec(data[offset..offset + bytes])
+}
+/// Logical alignment for pinned and device staging, with checked allocation arithmetic.
+pub fn aligned(bytes: u64, alignment: u64) -> Vec<u8> fails { basalt.core.EngineError } {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 2097152 {
+        fail basalt.core.EngineError.InvalidConfig { field: "alignment", message: "expected power of two up to 2 MiB" }
+    }
+    if bytes > std.u64.MAX - alignment + 1 { fail basalt.core.EngineError.Overflow { operation: "aligned allocation" } }
+    let out: Vec<u8> = []
+    for _ in 0..bytes { out.push(0) }
+    out
+}

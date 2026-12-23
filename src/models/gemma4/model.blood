@@ -1,0 +1,61 @@
+namespace basalt.models.gemma4
+
+pub struct Geometry {
+    pub layers: i64, pub width: i64, pub vocab: i64, pub feed_forward: i64,
+    pub heads: i64, pub kv_window: i64, pub kv_full: i64,
+    pub head_window: i64, pub head_full: i64, pub window: i64,
+    pub experts: i64, pub experts_used: i64, pub expert_width: i64,
+    pub context: i64, pub softcap: f32, pub epsilon: f32,
+    pub partial_rotary: f32, pub k_eq_v: bool
+}
+pub struct Model { pub file: basalt.artifact.ModelFile, pub geometry: Geometry }
+pub struct Session { pub slot: u64, pub position: i64, pub cells: Vec<basalt.core.ConversationKv> }
+
+priv fn number(file: basalt.artifact.ModelFile, suffix: str) -> i64 fails { basalt.core.EngineError } {
+    let key = "gemma4.$suffix"
+    basalt.artifact.metadata_i64(file, key) ?? fail basalt.core.EngineError.Malformed { area: "gemma4", message: "missing geometry key $key" }
+}
+priv fn optional(file: basalt.artifact.ModelFile, suffix: str) -> i64 {
+    basalt.artifact.metadata_i64(file, "gemma4.$suffix") ?? 0
+}
+/// GGUF geometry; unlike pack geometry its floating scalars must be materialized by the artifact reader.
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? basalt.artifact.metadata_string(file, "meta.arch") ?? ""
+    if arch != "gemma4" && arch != "gemma-4" {
+        fail basalt.core.EngineError.Unsupported { feature: "not a gemma4 model" }
+    }
+    let layers = number(file, "block_count")?
+    let width = number(file, "embedding_length")?
+    let heads = number(file, "attention.head_count")?
+    let kv_window = number(file, "attention.head_count_kv")?
+    let kv_full = number(file, "attention.head_count_kv_full")?
+    let head_window = number(file, "attention.key_length")?
+    let head_full = number(file, "attention.key_length_full")?
+    let window = number(file, "attention.sliding_window")?
+    let feed_forward = number(file, "feed_forward_length")?
+    let context = number(file, "context_length")?
+    let vocab = basalt.artifact.metadata_i64(file, "gemma4.vocab_size") ?? basalt.artifact.metadata_i64(file, "tokenizer.ggml.tokens.count") ?? 0
+    let experts = optional(file, "expert_count")
+    let used = optional(file, "expert_used_count")
+    let expert_width = optional(file, "expert_feed_forward_length")
+    if layers <= 0 || width <= 0 || width % 128 != 0 || heads <= 0 || window <= 0 || vocab <= 0 ||
+        kv_window <= 0 || kv_full <= 0 || heads % kv_window != 0 || heads % kv_full != 0 ||
+        (head_window != 256 && head_window != 512) || (head_full != 256 && head_full != 512) ||
+        experts < 0 || experts > 256 || used < 0 || used > 16 || (experts > 0 && (used == 0 || expert_width % 64 != 0)) {
+        fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid geometry or unsupported attention/expert shape" }
+    }
+    if req.max_context > context && context > 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds the model context" }
+    }
+    let geometry = Geometry { layers, width, vocab, feed_forward, heads, kv_window, kv_full,
+        head_window, head_full, window, experts, experts_used: used, expert_width, context,
+        softcap: 30.0, epsilon: 0.000001, partial_rotary: 0.25, k_eq_v: true }
+    Model { file: move file, geometry }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "slot", message: "outside configured sessions" }
+    }
+    Session { slot, position: 0, cells: [] }
+}

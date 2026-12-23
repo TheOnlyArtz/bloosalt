@@ -1,0 +1,25 @@
+namespace basalt.prefill
+
+test "prompt cache survival rules match window geometry" {
+    assert whole_from(100, 32) == 68
+    assert whole_from(12, 32) == 0
+    assert far_below(100, 4, 1, 8) == 71
+    assert may_resume(0, 70, 80)
+    assert !may_resume(69, 70, 80)
+    assert may_save(80, 80)
+}
+
+test "expert groups split on flag and size" {
+    let flags: Vec<bool> = [false, false, true, false, false, false]
+    let runs = cut_groups(flags.view_of(), 3)?
+    assert runs.len() == 3
+    assert runs[0].first == 0 && runs[0].end == 2
+    assert runs[1].first == 2 && runs[1].end == 5
+    assert runs[2].first == 5 && runs[2].end == 6
+}
+
+test "stage rows enforce minimum and cap" {
+    assert stage_rows(2, 12) == 2048
+    assert stage_rows(2, 2048) == 4096
+    assert stage_rows(4, 8192) == 16384
+}

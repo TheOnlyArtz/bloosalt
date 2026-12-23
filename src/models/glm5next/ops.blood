@@ -1,0 +1,117 @@
+namespace basalt.models.glm5next
+
+/// Per-layer KDA convolution: newest input followed by older taps.
+pub fn causal_conv(taps: [f32], history: [f32], width: u64, kernel: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in 0..width]
+    for d in 0..width {
+        for t in 0..kernel { out[d] += taps[t * width + d] * history[t * width + d] }
+    }
+    out
+}
+
+/// A decayed key/value linear-attention recurrence. State is one head's [key_dim,value_dim].
+pub fn kda_step(mut state: Vec<f32>, key: [f32], value: [f32], query: [f32], gate: f32) -> (Vec<f32>, Vec<f32>) {
+    let output: Vec<f32> = [0.0 for _ in 0..value.len()]
+    for j in 0..key.len() {
+        for v in 0..value.len() {
+            let at = j * value.len() + v
+            state[at] = gate * state[at] + key[j] * value[v]
+            output[v] += query[j] * state[at]
+        }
+    }
+    (state, output)
+}
+
+/// Row/column Sinkhorn scaling of positive mHC connection coefficients.
+pub fn sinkhorn(mut matrix: Vec<f32>, streams: u64, iterations: u64, epsilon: f32) -> Vec<f32> {
+    for _ in 0..iterations {
+        for row in 0..streams {
+            let sum = epsilon
+            for col in 0..streams { sum += matrix[row * streams + col] }
+            for col in 0..streams { matrix[row * streams + col] /= sum }
+        }
+        for col in 0..streams {
+            let sum = epsilon
+            for row in 0..streams { sum += matrix[row * streams + col] }
+            for row in 0..streams { matrix[row * streams + col] /= sum }
+        }
+    }
+    matrix
+}
+
+/// Softmax is not the GLM router gate: select on sigmoid scores and renormalise.
+pub fn route(logits: [f32], k: u64, scale: f32) -> (Vec<u64>, Vec<f32>) {
+    let ids: Vec<u64> = []
+    let scores: Vec<f32> = []
+    let n = if k < logits.len() { k } else { logits.len() }
+    for _ in 0..n {
+        let best: Option<u64> = .None
+        for j in 0..logits.len() {
+            let used = false
+            for id in ids { if id == j { used = true } }
+            if !used {
+                if best is .Some(prev) {
+                    if logits[j] > logits[prev] { best = .Some(j) }
+                } else { best = .Some(j) }
+            }
+        }
+        if best is .Some(j) { ids.push(j) }
+    }
+    let sum = 0.0f32
+    for id in ids {
+        let probability = 1.0 / (1.0 + std.f32.exp(-logits[id]))
+        scores.push(probability)
+        sum += probability
+    }
+    if sum > 0.0 {
+        for j in 0..scores.len() { scores[j] *= scale / sum }
+    }
+    (ids, scores)
+}
+
+/// Each four-token pool contributes one key, the mean of its four indexer keys.
+pub fn pool_keys(keys: [f32], count: u64, width: u64) -> Vec<f32> {
+    let pooled: Vec<f32> = [0.0 for _ in 0..width]
+    for t in 0..count {
+        for j in 0..width { pooled[j] += keys[t * width + j] }
+    }
+    if count > 0 {
+        for j in 0..width { pooled[j] /= count.to_f32() }
+    }
+    pooled
+}
+
+/// The indexer sorts pool dot-products, not individual token dot-products.
+pub fn select_pools(query: [f32], pools: [f32], width: u64, top: u64) -> Vec<u64> {
+    let count = pools.len() / width
+    let scores: Vec<f32> = []
+    let ids: Vec<u64> = []
+    if width == 0 { return ids }
+    for p in 0..count {
+        let value = 0.0f32
+        for j in 0..width { value += query[j] * pools[p * width + j] }
+        scores.push(value)
+    }
+    let n = if top < count { top } else { count }
+    for _ in 0..n {
+        let best: Option<u64> = .None
+        for p in 0..count {
+            let used = false
+            for id in ids { if id == p { used = true } }
+            if !used {
+                if best is .Some(prev) {
+                    if scores[p] > scores[prev] { best = .Some(p) }
+                } else { best = .Some(p) }
+            }
+        }
+        if best is .Some(p) { ids.push(p) }
+    }
+    ids
+}
+
+/// GLM clamps each SwiGLU branch before multiplication.
+pub fn swiglu(gate: f32, up: f32, clamp: f32) -> f32 {
+    let g = if gate > clamp { clamp } else if gate < -clamp { -clamp } else { gate }
+    let u = if up > clamp { clamp } else if up < -clamp { -clamp } else { up }
+    g / (1.0 + std.f32.exp(-g)) * u
+}

@@ -1,0 +1,30 @@
+namespace basalt.models.deepseek41
+
+test "compressed cache source changes only at a source boundary" {
+    assert kv_source(1) == -1
+    assert kv_source(19) == 14
+    assert kv_source(20) == 20
+}
+
+test "DeepSeek indexer mode changes at layer twenty" {
+    assert index_mode(19) == 0
+    assert index_mode(20) == 1
+    assert index_mode(21) == 2
+}
+
+test "cache rows include the compressor partial group" {
+    assert cache_rows(256, 128)? == 3
+}
+
+test "stable sparse index selection uses lower key on ties" {
+    let scores: Vec<f32> = [1.0, 3.0, 3.0, 2.0]
+    assert top_keys(scores, 3)? == [1u64, 2u64, 3u64]
+}
+
+test "sparse attention returns softmax weighted real values" {
+    let q: Vec<f32> = [0.0, 0.0]
+    let keys: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    let values: Vec<f32> = [2.0, 4.0, 6.0, 8.0]
+    let selected: Vec<u64> = [0, 1]
+    assert sparse_attention(q, keys, values, 2, 2, selected, 1.0)? == [4.0f32, 6.0f32]
+}

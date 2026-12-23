@@ -1,0 +1,90 @@
+namespace basalt.engine
+
+/// Basalt batch_plan.hpp: grow a chained draft window no faster than the last accepted window.
+pub fn drafts_ahead(used: i32, most: i32) -> i32 {
+    if most <= 1 { return 0 }
+    let want = if used > 2 { used } else { 2 }
+    if want < most { want } else { most - 1 }
+}
+
+/// Greedy marginal allocation; equal probabilities retain earlier slot order.
+pub fn batch_shares(joint: Vec<Vec<f64>>, cap: i32) -> Vec<i32> {
+    let n = joint.len()
+    let rows: Vec<i32> = []
+    if n == 0 || cap <= 0 { return rows }
+    for _ in 0..n { rows.push(1) }
+    if n > cap.to_u64() {
+        for i in 0..n { rows[i] = cap }
+        return rows
+    }
+    let left = cap - n.to_i32()
+    while left > 0 {
+        let best: Option<u64> = .None
+        let chance: f64 = 0.0
+        for i in 0..n {
+            let k = (rows[i] - 1).to_u64()
+            if k < joint[i].len() && joint[i][k] > chance {
+                chance = joint[i][k]
+                best = .Some(i)
+            }
+        }
+        if best is .Some(i) {
+            rows[i] += 1
+            left -= 1
+        } else { break }
+    }
+    let i: u64 = 0
+    while left > 0 {
+        rows[i] += 1
+        i = (i + 1) % n
+        left -= 1
+    }
+    rows
+}
+
+/// Minimum rows first, then remove least useful speculative tail rows.
+pub fn confident_shares(joint: Vec<Vec<f64>>, slots: i32, cap: i32) -> Vec<i32> {
+    let n = joint.len()
+    let rows: Vec<i32> = []
+    if n == 0 || cap <= 0 { return rows }
+    if n > cap.to_u64() {
+        for _ in 0..n { rows.push(cap) }
+        return rows
+    }
+    let busy = n.to_i32()
+    let divisor = if slots > busy { slots } else { busy }
+    let theta = 0.5 * busy.to_f64() / divisor.to_f64()
+    let total: i32 = 0
+    for i in 0..n {
+        let k: u64 = 0
+        while k < 4 && k < joint[i].len() && (k < 2 || joint[i][k] > theta) { k += 1 }
+        rows.push(1 + k.to_i32())
+        total += 1 + k.to_i32()
+    }
+    while total > cap {
+        let worst: Option<u64> = .None
+        let score: f64 = 2.0
+        for i in 0..n {
+            if rows[i] > 3 {
+                let p = joint[i][(rows[i] - 2).to_u64()]
+                if p <= score { score = p; worst = .Some(i) }
+            }
+        }
+        if worst is .Some(i) { rows[i] -= 1
+            total -= 1 } else { break }
+    }
+    while total > cap {
+        let most: u64 = 0
+        for i in 1..n { if rows[i] >= rows[most] { most = i } }
+        rows[most] -= 1
+        total -= 1
+    }
+    rows
+}
+
+/// End each prompt piece on the absolute grid, including after restore or yield.
+pub fn next_grid_end(pos: i64, end: i64, grid: i64) -> i64 {
+    if pos >= end || grid <= 0 { return pos }
+    let room = grid - pos % grid
+    if room >= end - pos { end } else { pos + room }
+}

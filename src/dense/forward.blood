@@ -1,0 +1,87 @@
+namespace basalt.dense
+
+/// CPU reference for the dense mixer's per-row RMS normalization.
+pub fn rms_norm(x: [f32], weight: [f32], epsilon: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if x.len() == 0 || x.len() != weight.len() { return out }
+    let sum = 0.0f32
+    for a in x { sum += a * a }
+    let scale = 1.0 / std.f32.sqrt(sum / x.len().to_f32() + epsilon)
+    for i in 0..x.len() { out.push(x[i] * scale * weight[i]) }
+    out
+}
+pub fn swiglu(gate: [f32], up: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if gate.len() != up.len() { return out }
+    for i in 0..gate.len() {
+        let g = gate[i]
+        out.push((g / (1.0 + std.f32.exp(-g))) * up[i])
+    }
+    out
+}
+/// Attention for one query head and an already rotated, causal KV cache.
+pub fn attend(q: [f32], keys: [f32], values: [f32], head_dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if head_dim == 0 || q.len() != head_dim || keys.len() != values.len() || keys.len() % head_dim != 0 { return out }
+    let scores: Vec<f32> = []
+    let largest = -3.402823466e38f32
+    let count = keys.len() / head_dim
+    for t in 0..count {
+        let dot = 0.0f32
+        for j in 0..head_dim { dot += q[j] * keys[t * head_dim + j] }
+        let score = dot / std.f32.sqrt(head_dim.to_f32())
+        scores.push(score)
+        if score > largest { largest = score }
+    }
+    let denom = 0.0f32
+    for i in 0..count { scores[i] = std.f32.exp(scores[i] - largest); denom += scores[i] }
+    for j in 0..head_dim {
+        let value = 0.0f32
+        for t in 0..count { value += scores[t] * values[t * head_dim + j] }
+        out.push(value / denom)
+    }
+    out
+}
+/// Gated delta state update: S <- decay*S + beta*(v - S*k)*k.
+/// Keys must be L2-normalized by the caller's Q/K norm stage.
+pub fn delta_update(mut state: Vec<f32>, key: [f32], value: [f32], beta: f32, decay: f32) -> Vec<f32> {
+    let dim = key.len()
+    if dim == 0 || dim != value.len() || state.len() != dim * dim { return state }
+    for row in 0..dim {
+        let prediction = 0.0f32
+        for col in 0..dim { prediction += state[row * dim + col] * key[col] }
+        let residual = beta * (value[row] - prediction)
+        for col in 0..dim {
+            let at = row * dim + col
+            state[at] = decay * state[at] + residual * key[col]
+        }
+    }
+    state
+}
+pub fn delta_read(state: [f32], query: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let dim = query.len()
+    if dim == 0 || state.len() != dim * dim { return out }
+    for row in 0..dim {
+        let sum = 0.0f32
+        for col in 0..dim { sum += state[row * dim + col] * query[col] }
+        out.push(sum)
+    }
+    out
+}
+/// Multi-axis RoPE: each half of the rotary dimension uses one M-RoPE position axis.
+pub fn mrope(mut vector: Vec<f32>, positions: [i64], base: f64, rotary_dim: u64) -> Vec<f32> {
+    if rotary_dim == 0 || rotary_dim > vector.len() || rotary_dim % 2 != 0 || positions.len() == 0 { return vector }
+    let pairs = rotary_dim / 2
+    for i in 0..pairs {
+        let axis = std.num.clamp(i * positions.len() / pairs, 0, positions.len() - 1)
+        let theta = positions[axis].to_f64() / std.f64.pow(base, (2 * i).to_f64() / rotary_dim.to_f64())
+        let cosine = std.f64.cos(theta).to_f32()
+        let sine = std.f64.sin(theta).to_f32()
+        let a = vector[2 * i]
+        let b = vector[2 * i + 1]
+        vector[2 * i] = a * cosine - b * sine
+        vector[2 * i + 1] = a * sine + b * cosine
+    }
+    vector
+}

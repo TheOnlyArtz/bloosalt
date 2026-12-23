@@ -1,0 +1,56 @@
+namespace basalt.artifact
+
+/// Cached source bytes and absolute tensor spans; all spans are checked on opening.
+pub struct ModelFile {
+    pub shards: Vec<Vec<u8>>,
+    pub tensors: Vec<Tensor>,
+    pub metadata: Vec<Metadata>,
+    pub sections: Vec<Section>
+}
+pub struct Tensor {
+    pub name: str,
+    pub dtype: basalt.core.DType,
+    pub dims: Vec<u64>,
+    pub shard: u64,
+    pub offset: u64,
+    pub bytes: u64
+}
+pub struct Metadata { pub key: str, pub value: MetadataValue }
+pub enum MetadataValue { String(str), Signed(i64), Unsigned(u64), Array { element_type: u32, count: u64, bytes: Vec<u8> }, Other { tag: u32, bytes: Vec<u8> } }
+pub struct Section { pub name: str, pub offset: u64, pub bytes: u64, pub shard: u64 }
+
+pub fn tensor(file: ModelFile, name: str) -> Tensor fails { basalt.core.EngineError } {
+    for t in file.tensors {
+        if t.name == name { return t.clone() }
+    }
+    fail basalt.core.EngineError.NotFound { resource: name.to_owned() }
+}
+pub fn metadata_string(file: ModelFile, key: str) -> Option<str> {
+    for kv in file.metadata {
+        if kv.key == key {
+            if kv.value is .String(s) { return .Some(s.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+pub fn metadata_i64(file: ModelFile, key: str) -> Option<i64> {
+    for kv in file.metadata {
+        if kv.key == key {
+            return match kv.value {
+                .Signed(n) => .Some(n),
+                .Unsigned(n) if n <= 9223372036854775807u64 => .Some(n.to_i64()),
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+pub fn bytes(file: ModelFile, t: Tensor) -> Vec<u8> fails { basalt.core.EngineError } {
+    if t.shard >= file.shards.len() { fail basalt.core.EngineError.Malformed { area: "tensor", message: "invalid shard" } }
+    let data = file.shards[t.shard]
+    if t.offset > data.len() || t.bytes > data.len() - t.offset {
+        fail basalt.core.EngineError.Malformed { area: "tensor", message: "tensor exceeds shard" }
+    }
+    std.slice.to_vec(data[t.offset..t.offset + t.bytes])
+}

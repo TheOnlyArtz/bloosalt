@@ -1,0 +1,41 @@
+namespace basalt.models.ernie55
+
+test "packed ERNIE cache rows match the kernel header" {
+    assert hca_row_bytes(true) == 608
+    assert dsa_row_bytes(true) == 656
+    assert index_row_bytes(true) == 68
+    assert cache_bytes(128, true)? == 2 * 37 * 608 + 128 * 6 * 724
+}
+
+test "fp16 hybrid cache preserves full latent and index dimensions" {
+    assert cache_bytes(128, false)? == 2 * 37 * 1024 + 128 * 6 * 1408
+}
+
+test "split feature router picks lowest expert id when tied" {
+    let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let bias: Vec<f32> = [0.0, 0.0, 0.0]
+    let scales: Vec<f32> = [1.0, 1.0, 1.0]
+    let resident: Vec<bool> = [false, false, false]
+    let routed = route(logits, bias, scales, resident, 2, true, 0.0)?
+    assert routed.ids == [0u64, 1u64]
+    assert routed.weights == [0.5f32, 0.5f32]
+}
+
+test "resident prior changes selection but not expert weights" {
+    let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let bias: Vec<f32> = [0.0, 0.0]
+    let scales: Vec<f32> = [1.0, 1.0]
+    let resident: Vec<bool> = [false, true]
+    let routed = route(logits, bias, scales, resident, 1, true, 0.05)?
+    assert routed.ids == [1u64]
+    assert routed.weights == [1.0f32]
+}
+
+test "zero mHC mixer gives doubly stochastic matrix" {
+    let mix: Vec<f32> = [0.0 for i in 0..24]
+    let base: Vec<f32> = [0.0 for i in 0..24]
+    let scales: Vec<f32> = [1.0, 1.0, 1.0]
+    let coef = mhc_coefficients(mix, 0.0, 4, scales, base, 0.000001, 0.0, 4)?
+    assert coef[8] == 0.25
+    assert coef[0] == 0.5
+}

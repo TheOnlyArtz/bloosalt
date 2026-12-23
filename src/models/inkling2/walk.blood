@@ -1,0 +1,45 @@
+namespace basalt.models.inkling2
+
+@derive(Copy, Eq)
+pub enum Buffer { X0, Pre, I12a, I12b, BankOut, I18, H0, H1 }
+
+pub struct WalkStep {
+    pub visit: i32, pub input: Buffer, pub output: Buffer,
+    pub blocks: Vec<Buffer>, pub messages: bool,
+    pub bank_first: Buffer, pub bank_last: Buffer
+}
+pub struct Walk { pub steps: Vec<WalkStep>, pub final_input: Buffer, pub blocks: Vec<Buffer> }
+
+priv fn middle(pass: i32) -> Buffer { if pass % 2 == 0 { .I12a } else { .I12b } }
+
+/// Mirrors walk.cpp: the second/third core passes reread the prelude output, never their previous output.
+pub fn walk(layers: i32, block: i32, start: i32, end: i32, passes: i32) -> Walk fails { basalt.core.EngineError } {
+    if block <= 0 || start != block || end - start != 2 * block || layers - end != block {
+        fail basalt.core.EngineError.InvalidConfig { field: "loop", message: "Inkling forward requires a prelude, two core blocks, and a coda" }
+    }
+    let visits = loop_visits(layers, start, end, passes)?
+    let steps: Vec<WalkStep> = []
+    let blocks: Vec<Buffer> = []
+    let pre_blocks: Vec<Buffer> = []
+    let hid: Buffer = .X0
+    for i in 0..visits.len() {
+        let v = visits[i]
+        if v.layer == start {
+            if v.pass == 0 { pre_blocks = blocks.clone() } else { blocks = pre_blocks.clone() }
+        }
+        let next: Option<Visit> = if i + 1 < visits.len() { .Some(visits[i + 1]) } else { .None }
+        let out = match next {
+            .Some(n) if n.layer == start => if n.pass == 0 { Buffer.Pre } else { Buffer.BankOut },
+            .Some(n) if n.layer == start + block => middle(n.pass),
+            .Some(n) if n.layer == end => Buffer.I18,
+            _ => if hid == .H0 { Buffer.H1 } else { Buffer.H0 }
+        }
+        steps.push(WalkStep {
+            visit: i.to_i32(), input: hid, output: out, blocks: blocks.clone(),
+            messages: v.pass > 0, bank_first: middle(v.pass - 1), bank_last: .BankOut
+        })
+        if v.layer % block == 0 { blocks.push(hid) }
+        hid = match next { .Some(n) if n.layer == start => .Pre, _ => out }
+    }
+    Walk { steps, final_input: hid, blocks }
+}
