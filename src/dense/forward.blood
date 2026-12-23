@@ -22,7 +22,7 @@ pub fn swiglu(gate: [f32], up: [f32]) -> Vec<f32> {
 /// Attention for one query head and an already rotated, causal KV cache.
 pub fn attend(q: [f32], keys: [f32], values: [f32], head_dim: u64) -> Vec<f32> {
     let out: Vec<f32> = []
-    if head_dim == 0 || q.len() != head_dim || keys.len() != values.len() || keys.len() % head_dim != 0 { return out }
+    if head_dim == 0 || q.len() != head_dim || keys.len() == 0 || keys.len() != values.len() || keys.len() % head_dim != 0 { return out }
     let scores: Vec<f32> = []
     let largest = -3.402823466e38f32
     let count = keys.len() / head_dim
@@ -49,7 +49,7 @@ pub fn delta_update(mut state: Vec<f32>, key: [f32], value: [f32], beta: f32, de
     if dim == 0 || dim != value.len() || state.len() != dim * dim { return state }
     for row in 0..dim {
         let prediction = 0.0f32
-        for col in 0..dim { prediction += state[row * dim + col] * key[col] }
+        for col in 0..dim { prediction += decay * state[row * dim + col] * key[col] }
         let residual = beta * (value[row] - prediction)
         for col in 0..dim {
             let at = row * dim + col

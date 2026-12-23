@@ -34,7 +34,7 @@ pub fn penalize(logits: [f32], history: [u64], repeat_penalty: f32, presence: f3
 
 /// Temperature, top-k and nucleus filtering; cumulative mass is evaluated in descending score order.
 pub fn distribution(logits: [f32], temperature: f32, top_k: u64, top_p: f32, min_p: f32) -> Vec<f32> fails { basalt.core.EngineError } {
-    if temperature <= 0.0 || top_p <= 0.0 || top_p > 1.0 || min_p < 0.0 || min_p > 1.0 { fail basalt.core.EngineError.InvalidConfig { field: "sampling", message: "invalid temperature or probability" } }
+    if logits.len() == 0 || !temperature.is_finite() || temperature <= 0.0 || !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 || !min_p.is_finite() || min_p < 0.0 || min_p > 1.0 { fail basalt.core.EngineError.InvalidConfig { field: "sampling", message: "invalid temperature or probability" } }
     let scaled: Vec<f32> = []
     for v in logits { scaled.push(v / temperature) }
     let probs = softmax(scaled.view_of())?
@@ -59,6 +59,7 @@ pub fn distribution(logits: [f32], temperature: f32, top_k: u64, top_p: f32, min
         }
         cumulative += probs[id]
     }
+    if mass <= 0.0 || !mass.is_finite() { fail basalt.core.EngineError.Malformed { area: "sampling", message: "no finite candidates after filtering" } }
     for i in 0..out.len() { out[i] /= mass }
     out
 }

@@ -8,7 +8,16 @@ pub struct SplitCut { pub first: Vec<i32>, pub need: Vec<u64>, pub error: str }
 
 pub fn shares_for(cards: basalt.core.GpuCards, use: ShareUse) -> Shares {
     let n = cards.cards.len()
-    if n == cards.given.len() && n > 0 { return Shares { of: cards.given.clone(), from: "gpu-share" } }
+    if n == cards.given.len() && n > 0 {
+        let sum = 0.0
+        let valid = true
+        for w in cards.given { if !w.is_finite() || w < 0.0 { valid = false } else { sum += w } }
+        if valid && sum > 0.0 {
+            let normalized: Vec<f64> = []
+            for w in cards.given { normalized.push(w / sum) }
+            return Shares { of: normalized, from: "gpu-share" }
+        }
+    }
     let weights: Vec<f64> = []
     let sum = 0.0
     let known = n > 0
@@ -16,7 +25,7 @@ pub fn shares_for(cards: basalt.core.GpuCards, use: ShareUse) -> Shares {
         let w = if use == .Stages { card.bandwidth } else { card.free.to_f64() }
         weights.push(w)
         sum += w
-        if w <= 0.0 { known = false }
+        if !w.is_finite() || w <= 0.0 { known = false }
     }
     let shares: Vec<f64> = []
     for w in weights {
@@ -58,6 +67,7 @@ pub fn deal_experts(bytes: [u64], room: [u64], shares: [f64]) -> Vec<i32> {
     let open: Vec<bool> = []
     for _ in bytes { owner.push(-1) }
     for _ in room { used.push(0); taken.push(0); open.push(true) }
+    if room.len() == 0 { return owner }
     for i in 0..bytes.len() {
         loop {
             let best = -1i32
@@ -107,7 +117,8 @@ pub fn split_cut(cards: basalt.core.GpuCards, spec: SplitSpec) -> SplitCut {
             if i < spec.fixed.len() { fixed_upto += spec.fixed[i] }
             let best = first[i]
             let distance = -1.0
-            for boundary in first[i].to_u64()..layers + 1 {
+            let remaining = n - i - 1
+            for boundary in first[i].to_u64() + 1..layers - remaining + 1 {
                 let off = std.f64.abs((fixed_upto + prefix[boundary]).to_f64() - want)
                 if distance < 0.0 || off < distance { best = boundary.to_i32(); distance = off }
             }

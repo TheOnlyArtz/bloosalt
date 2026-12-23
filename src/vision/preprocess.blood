@@ -25,9 +25,12 @@ pub fn Geometry.default() -> Geometry { Geometry {} }
 pub fn decode_ppm(bytes: [u8], max_pixels: u64) -> Option<Image> {
     if bytes.len() < 4 || bytes[0] != 'P' || bytes[1] != '6' { return .None }
     let at: u64 = 2
-    let w = ppm_number(bytes, mut at)?
-    let h = ppm_number(bytes, mut at)?
-    let maxval = ppm_number(bytes, mut at)?
+    let (w, next_w) = ppm_number(bytes, at)?
+    at = next_w
+    let (h, next_h) = ppm_number(bytes, at)?
+    at = next_h
+    let (maxval, next_max) = ppm_number(bytes, at)?
+    at = next_max
     if w == 0 || h == 0 || w > max_pixels / h || maxval != 255 || at >= bytes.len() { return .None }
     // The final header delimiter is exactly one byte (possibly CRLF).
     if bytes[at] != ' ' && bytes[at] != '\n' && bytes[at] != '\r' && bytes[at] != '\t' { return .None }
@@ -40,7 +43,7 @@ pub fn decode_ppm(bytes: [u8], max_pixels: u64) -> Option<Image> {
     .Some(Image { w, h, rgb })
 }
 
-priv fn ppm_number(bytes: [u8], mut at: u64) -> Option<u64> {
+priv fn ppm_number(bytes: [u8], mut at: u64) -> Option<(u64, u64)> {
     while at < bytes.len() {
         if bytes[at] == '#' {
             while at < bytes.len() && bytes[at] != '\n' { at += 1 }
@@ -56,7 +59,7 @@ priv fn ppm_number(bytes: [u8], mut at: u64) -> Option<u64> {
         n = n * 10 + digit
         at += 1
     }
-    .Some(n)
+    .Some((n, at))
 }
 
 /// Premultiplied alpha over a constant RGB background, rounded to nearest integer.

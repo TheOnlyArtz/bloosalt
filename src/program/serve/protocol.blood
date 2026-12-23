@@ -23,25 +23,36 @@ priv fn decimal(text: str) -> i64 fails { basalt.core.EngineError } {
     value
 }
 
-/// Parse the integer-token wire form; extended GENT, images and option keys require their own payload parser.
+/// Parse the integer-token wire form. Framed GENT and image commands must be
+/// handled by the framed payload reader, never interpreted as integer prompts.
 pub fn parse(line: str) -> Command fails { basalt.core.EngineError } {
     let fields = line.split(" ")
     if fields.len() == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "empty command" } }
     let name = fields[0]
-    if name == "QUIT" { return .Quit }
-    if name == "STATS" { return .Stats }
-    if name == "SLEEP" { return .Sleep }
-    if name == "WAKE" { return .Wake }
-    if name == "STOP" { return .Stop { slot: .None } }
+    if name == "QUIT" || name == "STATS" || name == "SLEEP" || name == "WAKE" || name == "STOP" {
+        if fields.len() != 1 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "unexpected command arguments" } }
+        return match name {
+            "QUIT" => .Quit,
+            "STATS" => .Stats,
+            "SLEEP" => .Sleep,
+            "WAKE" => .Wake,
+            _ => .Stop { slot: .None }
+        }
+    }
+    if name == "BSTOP" {
+        if fields.len() != 2 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "BSTOP requires one slot" } }
+        return .Stop { slot: .Some(decimal(fields[1])?.to_u64()) }
+    }
     if name == "PROBE" { return .Probe { argument: line.clone() } }
     if name == "GEN" || name == "BGEN" || name == "SGEN" {
-        let batch = name == "BGEN" || name == "SGEN"
-        let off: u64 = if name == "SGEN" { 1 } else { 0 }
-        if fields.len() < off + 3 {
-            fail basalt.core.EngineError.Malformed { area: "protocol", message: "expected limit and comma-separated token ids" }
+        let batch = name != "GEN"
+        let off: u64 = if batch { 1 } else { 0 }
+        if fields.len() != off + 3 {
+            fail basalt.core.EngineError.Malformed { area: "protocol", message: "expected slot, limit and comma-separated token ids without trailing fields" }
         }
-        let slot: Option<u64> = if off == 1 { .Some(decimal(fields[1])?.to_u64()) } else { .None }
+        let slot: Option<u64> = if batch { .Some(decimal(fields[1])?.to_u64()) } else { .None }
         let limit = decimal(fields[off + 1])?
+        if limit == 0 { fail basalt.core.EngineError.Malformed { area: "protocol", message: "limit must be positive" } }
         let ids: Vec<i32> = []
         for part in fields[off + 2].split(",") {
             let n = decimal(part)?
