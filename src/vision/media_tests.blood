@@ -1,0 +1,29 @@
+namespace basalt.vision
+
+test "pure codec decodes P6 into RGB with exact dimensions" {
+    let data: Vec<u8> = [80, 54, 10, 50, 32, 49, 10, 50, 53, 53, 10, 10, 20, 30, 40, 50, 60]
+    let background: Vec<u8> = [255, 255, 255]
+    let result = try basalt.vision.decode_image(data, 16, background)
+    assert result is .Ok(_)
+    if result is .Ok(image) {
+        assert image.w == 2
+        assert image.h == 1
+        assert image.rgb[0] == 10
+        assert image.rgb[5] == 60
+    }
+}
+
+test "orientation six rotates clockwise" {
+    let source = basalt.vision.Image { w: 2, h: 1, rgb: [10, 11, 12, 20, 21, 22] }
+    let rotated = basalt.vision.orient(source, 6)
+    assert rotated.w == 1
+    assert rotated.h == 2
+    assert rotated.rgb[0] == 10
+    assert rotated.rgb[3] == 20
+}
+
+test "corrupt compressed media is rejected before returning an image" {
+    let data: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let background: Vec<u8> = [255, 255, 255]
+    assert (try basalt.vision.decode_image(data, 16, background)).is_err()
+}

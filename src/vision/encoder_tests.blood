@@ -1,0 +1,19 @@
+namespace basalt.vision
+
+test "one patch uses learned embedding and projection rather than geometry alone" {
+    let tower = basalt.vision.Tower {
+        hidden: 2, input: 1, heads: 1, feed: 2, project: 1, merge: 1,
+        patch_weight: [1.0, -1.0], patch_bias: [0.0, 0.0], positions: [0.0, 0.0],
+        blocks: [], post_weight: [1.0, 1.0], post_bias: [0.0, 0.0],
+        projector: [2.0, 0.0], projector_bias: [0.5]
+    }
+    let pixels: Vec<f32> = [1.0]
+    let result = try basalt.vision.encode(tower, pixels, 1, 1)
+    assert result is .Ok(_)
+    if result is .Ok(encoded) {
+        assert encoded.rows == 1
+        assert encoded.values.len() == 1
+        assert encoded.values[0] > 2.49
+        assert encoded.values[0] < 2.51
+    }
+}

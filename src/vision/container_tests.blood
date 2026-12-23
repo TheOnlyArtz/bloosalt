@@ -1,0 +1,18 @@
+namespace basalt.vision
+
+test "MP4 probe checks box boundaries and exposes compressed payload" {
+    let data: Vec<u8> = [0, 0, 0, 8, 102, 116, 121, 112, 0, 0, 0, 11, 109, 100, 97, 116, 1, 2, 3]
+    let result = try basalt.vision.probe_container(data)
+    assert result is .Ok(_)
+    if result is .Ok(probe) {
+        assert probe.payload_offset == 16
+        assert probe.payload_bytes == 3
+    }
+}
+
+test "truncated MP4 boxes and EBML headers cannot be admitted" {
+    let bad_mp4: Vec<u8> = [0, 0, 0, 8, 102, 116, 121, 112, 0, 0, 0, 20, 109, 100, 97, 116, 1]
+    let bad_ebml: Vec<u8> = [26, 69, 223, 163, 255]
+    assert (try basalt.vision.probe_container(bad_mp4)).is_err()
+    assert (try basalt.vision.probe_container(bad_ebml)).is_err()
+}

@@ -1,0 +1,46 @@
+namespace basalt.program.cli
+
+/// Config v2 is applied before CLI flags, so command-line values always win.
+/// Reject unknown keys rather than silently changing model placement or sampling.
+pub fn config_defaults(text: str) -> Options fails { basalt.core.EngineError } {
+    let root = try { std.json.Value.parse(text) } catch {
+        _ => fail basalt.core.EngineError.InvalidConfig { field: "config", message: "invalid JSON" }
+    }
+    if !root.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "config", message: "expected object" } }
+    let o = defaults()
+    let version = match root.get_view("version") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    if version != 2 { fail basalt.core.EngineError.InvalidConfig { field: "version", message: "expected config version 2" } }
+    let cursor = std.json.Cursor.new(text)
+    loop {
+        let field = try { cursor.next_field()? } catch { _ => fail basalt.core.EngineError.InvalidConfig { field: "config", message: "invalid object" } }
+        let .Some(entry) = field else { break }
+        let key = std.text.from_utf8_lossy(entry.key_raw)
+        if key != "version" && key != "model" && key != "engine" && key != "server" {
+            fail basalt.core.EngineError.InvalidConfig { field: key, message: "unknown config key" }
+        }
+    }
+    if root.get_view("model") is .Some(model) {
+        if !model.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "model", message: "expected object" } }
+        if model.get_view("path") is .Some(path) {
+            o.model = path.as_str() ?? fail basalt.core.EngineError.InvalidConfig { field: "model.path", message: "expected string" }
+        }
+        if model.get_view("model") is .Some(path) {
+            o.model = path.as_str() ?? fail basalt.core.EngineError.InvalidConfig { field: "model.model", message: "expected string" }
+        }
+    }
+    if root.get_view("engine") is .Some(engine) {
+        if !engine.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "engine", message: "expected object" } }
+        if engine.get_view("max-context") is .Some(v) {
+            o.max_context = v.as_i64() ?? fail basalt.core.EngineError.InvalidConfig { field: "engine.max-context", message: "expected integer" }
+        }
+        if engine.get_view("max-running") is .Some(v) {
+            let n = v.as_i64() ?? fail basalt.core.EngineError.InvalidConfig { field: "engine.max-running", message: "expected integer" }
+            if n < 0 || n > 2147483647 { fail basalt.core.EngineError.InvalidConfig { field: "engine.max-running", message: "out of range" } }
+            o.max_running = n.to_i32()
+        }
+        if engine.get_view("kv-pool") is .Some(v) {
+            o.kv_pool = v.as_bool() ?? fail basalt.core.EngineError.InvalidConfig { field: "engine.kv-pool", message: "expected boolean" }
+        }
+    }
+    o
+}

@@ -1,0 +1,120 @@
+namespace basalt.program.cli
+
+/// CLI is the sole owner of user-facing load defaults. CPU is the only wired provider.
+pub fn load_request(o: Options) -> basalt.core.LoadRequest {
+    basalt.core.LoadRequest {
+        paths: [o.model.clone()], diag_dump: "", diag_tier_ram: 0, diag_tier_vram: 0,
+        gpus: basalt.core.GpuCards { mode: .One, cards: [], given: [], diag_cut: 0, diag_same: false },
+        max_context: o.max_context, sessions: if o.max_running > 0 { o.max_running } else { 1 },
+        vision: false, expert_profile: "", expert_cache: 0, resident_budget: 0,
+        pool_workers: 0, pool_affinity: .All, pool_affinity_given: false,
+        peer_reserve_mib: 0, prompt_skip: false, vram_reserve_mib: 0, vram_reserve_given: false,
+        spec: 0, draft: false, drafter_device: 0, profile_dir: "", draft_experts: 0,
+        diag_tier_frozen: false, kv: o.kv.clone(), ple_io: "", rope: basalt.core.RopeFlags {
+            type_name: "", scale: 0.0, freq_base: 0.0, freq_scale: 0.0, orig_ctx: 0.0,
+            ext_factor: -1.0, attn_factor: 0.0, beta_fast: 0.0, beta_slow: 0.0
+        }, route: basalt.core.RouteFlags { tail_skip: -1, prior: -1.0 },
+        kv_resident: 0, kv_pool: o.kv_pool, diag_rows: 0, diag_mtp_drafter: false
+    }
+}
+
+pub fn sampling(o: Options) -> basalt.core.SamplingParams {
+    basalt.core.SamplingParams {
+        temperature: if o.greedy { 0.0 } else { o.temperature.to_f32() },
+        top_k: o.top_k, top_p: o.top_p.to_f32(), min_p: o.min_p.to_f32(),
+        repeat_penalty: o.repeat_penalty.to_f32(), frequency_penalty: 0.0,
+        presence_penalty: 0.0, seed: o.seed
+    }
+}
+
+/// A bounded event pump prevents a perpetually refused or stalled slot from hanging the CLI.
+/// It does not acknowledge success until the scheduler emits Done for this request.
+pub fn collect(mut engine: basalt.scheduler.Engine, id: u64) -> Vec<i32> fails { basalt.core.EngineError } {
+    let output: Vec<i32> = []
+    let stalled: i64 = 0
+    let rounds: i64 = 0
+    let limit = engine.context.saturating_mul(4).saturating_add(256)
+    while rounds < limit {
+        rounds += 1
+        basalt.scheduler.tick(mut engine)?
+        let progressed = false
+        for event in basalt.scheduler.drain(mut engine) {
+            if event.id != id { continue }
+            match event.kind {
+                .Token => {
+                    if event.token is .Some(token) { output.push(token) }
+                    progressed = true
+                },
+                .Prompt => progressed = true,
+                .Done => return output,
+                .Error => fail basalt.core.EngineError.Internal { message: event.detail },
+                _ => {}
+            }
+        }
+        if progressed { stalled = 0 } else { stalled += 1 }
+        if stalled > 8 { fail basalt.core.EngineError.Refused { message: "request made no progress" } }
+    }
+    fail basalt.core.EngineError.Refused { message: "generation exceeded scheduling budget" }
+}
+
+pub fn prompt_ids(file: basalt.artifact.ModelFile, o: Options) -> Vec<i32> needs { std.sys.Fs } fails { basalt.core.EngineError } {
+    if o.tokens.len() > 0 { return o.tokens.clone() }
+    let text = if o.prompt_file != "" {
+        try { std.sys.Fs.read_text(o.prompt_file) } catch {
+            _ => fail basalt.core.EngineError.Io { path: o.prompt_file.clone(), message: "cannot read prompt" }
+        }
+    } else { o.prompt.clone() }
+    if text == "" { fail basalt.core.EngineError.InvalidConfig { field: "prompt", message: "supply --tokens, --prompt or --prompt-file" } }
+    let tokenizer = basalt.tokenizer.load(file, basalt.core.TokenizerSpec { vocab_key: "", chat_format: "" })?
+    let ids = basalt.tokenizer.encode(tokenizer, text)?
+    if ids.len() == 0 { fail basalt.core.EngineError.Tokenizer { message: "prompt encoded to no tokens" } }
+    ids
+}
+
+pub fn run_model(move file: basalt.artifact.ModelFile, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+    if o.command == "serve" {
+        let request = load_request(o)
+        let engine = basalt.scheduler.start(move file, move request)?
+        if o.config != "" {
+            let text = try { std.sys.Fs.read_text(o.config) } catch {
+                _ => fail basalt.core.EngineError.Io { path: o.config.clone(), message: "cannot read server configuration" }
+            }
+            let cfg = try { basalt.serve.parse_config(text) } catch {
+                _ => fail basalt.core.EngineError.InvalidConfig { field: "server", message: "invalid server configuration" }
+            }
+            basalt.http.serve_config(mut engine, cfg)?
+        } else {
+            basalt.http.serve(mut engine, "127.0.0.1:8095")?
+        }
+        return 0
+    }
+    if o.command == "probe" || o.command == "quality" {
+        fail basalt.core.EngineError.Unsupported { feature: "requested diagnostic requires reference fixtures" }
+    }
+    let prompt = prompt_ids(file, o)?
+    if prompt.len() >= o.max_context.to_u64() || o.max_new <= 0 || o.max_new > o.max_context - prompt.len().to_i64() {
+        fail basalt.core.EngineError.InvalidConfig { field: "max_new", message: "prompt and output exceed context" }
+    }
+    let tokenizer: Option<basalt.tokenizer.Tokenizer> = if o.token_ids { .None } else {
+        .Some(basalt.tokenizer.load(file, basalt.core.TokenizerSpec { vocab_key: "", chat_format: "" })?)
+    }
+    let request = load_request(o)
+    let engine = basalt.scheduler.start(move file, move request)?
+    if o.stop_eos { engine.eos = o.eos_ids.clone() }
+    let repeats = if o.command == "bench" { o.runs } else { 1 }
+    for run in 0..repeats {
+        let id = basalt.scheduler.submit_limited(mut engine, prompt.clone(), sampling(o), o.max_new)?
+        let ids = collect(mut engine, id)?
+        if o.command == "bench" {
+            std.sys.Stdio.eprintln("basalt bench run ${run + 1}: ${prompt.len()} prompt tokens, ${ids.len()} generated tokens")
+        } else if o.token_ids {
+            for token in ids {
+                std.sys.Stdio.write_out("$token\n") catch { _ => fail basalt.core.EngineError.Io { path: "stdout", message: "cannot write tokens" } }
+            }
+        } else if tokenizer is .Some(t) {
+            let text = basalt.tokenizer.decode(t, ids.view_of())?
+            std.sys.Stdio.write_out(text) catch { _ => fail basalt.core.EngineError.Io { path: "stdout", message: "cannot write response" } }
+        }
+    }
+    0
+}

@@ -1,0 +1,84 @@
+namespace basalt.serve.api
+
+pub struct ApiError { pub status: u16, pub message: str }
+pub struct Generation {
+    pub tokens: Vec<i32>, pub maximum: i64, pub sampling: basalt.core.SamplingParams,
+    pub stream: bool, pub usage: bool, pub model: str,
+}
+
+priv fn member(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } { v.get_view(name) }
+
+/// Token IDs are accepted losslessly. Text is rejected until the tokenizer belonging
+/// to the loaded pack is supplied; never substitute character codes for BPE IDs.
+pub fn parse_generation(v: std.json.Value, context: i64) -> Generation fails { ApiError } {
+    if !v.is_object() { fail ApiError { status: 400, message: "expected JSON object" } }
+    let prompt = member(v, "prompt_tokens") ?? fail ApiError { status: 501, message: "text generation requires the loaded model tokenizer; supply prompt_tokens" }
+    if !prompt.is_array() || prompt.len() == 0 || prompt.len() > context.to_u64() {
+        fail ApiError { status: 422, message: "prompt_tokens must be a nonempty array within context" }
+    }
+    let tokens: Vec<i32> = []
+    for i in 0..prompt.len() {
+        let n = (prompt.at_view(i) ?? fail ApiError { status: 422, message: "invalid token index" }).as_i64() ?? fail ApiError { status: 422, message: "token must be an integer" }
+        if n < 0 || n > 2147483647 { fail ApiError { status: 422, message: "token out of range" } }
+        tokens.push(n.to_i32())
+    }
+    if member(v, "n") is .Some(n) && n.as_u64() != .Some(1) { fail ApiError { status: 400, message: "only one choice is supported" } }
+    for name in ["tools", "tool_choice", "response_format", "grammar", "logprobs", "top_logprobs", "stop", "images"] {
+        if member(v, name) is .Some(_) { fail ApiError { status: 501, message: "$name requires a tokenizer or grammar adapter" } }
+    }
+    let maximum = match member(v, "max_tokens") {
+        .Some(n) => n.as_i64() ?? fail ApiError { status: 422, message: "max_tokens must be an integer" },
+        .None => context - tokens.len().to_i64(),
+    }
+    if maximum <= 0 || maximum > context - tokens.len().to_i64() { fail ApiError { status: 422, message: "max_tokens exceeds available context" } }
+    let stream = match member(v, "stream") { .None => false, .Some(b) => b.as_bool() ?? fail ApiError { status: 422, message: "stream must be a boolean" } }
+    let usage = match member(v, "stream_options") {
+        .None => false,
+        .Some(o) => {
+            if !o.is_object() { fail ApiError { status: 422, message: "stream_options must be an object" } }
+            match member(o, "include_usage") { .None => false, .Some(b) => b.as_bool() ?? fail ApiError { status: 422, message: "include_usage must be boolean" } }
+        },
+    }
+    let temp = match member(v, "temperature") { .None => 1.0, .Some(n) => (n.as_f64() ?? fail ApiError { status: 422, message: "temperature must be numeric" }).to_f32() }
+    let top_p = match member(v, "top_p") { .None => 1.0, .Some(n) => (n.as_f64() ?? fail ApiError { status: 422, message: "top_p must be numeric" }).to_f32() }
+    let min_p = match member(v, "min_p") { .None => 0.0, .Some(n) => (n.as_f64() ?? fail ApiError { status: 422, message: "min_p must be numeric" }).to_f32() }
+    let top_k = match member(v, "top_k") { .None => 0, .Some(n) => (n.as_i64() ?? fail ApiError { status: 422, message: "top_k must be integer" }).to_i32() }
+    if temp < 0.0 || temp > 2.0 || top_p <= 0.0 || top_p > 1.0 || min_p < 0.0 || min_p > 1.0 || top_k < 0 {
+        fail ApiError { status: 422, message: "invalid sampling range" }
+    }
+    let seed = match member(v, "seed") { .None => 0, .Some(n) => n.as_u64() ?? fail ApiError { status: 422, message: "seed must be nonnegative" } }
+    let model = match member(v, "model") { .None => "basalt", .Some(n) => n.as_str() ?? fail ApiError { status: 422, message: "model must be a string" } }
+    Generation { tokens, maximum, stream, usage, model, sampling: basalt.core.SamplingParams {
+        temperature: temp, top_k, top_p, min_p, seed, repeat_penalty: 1.0,
+        presence_penalty: 0.0, frequency_penalty: 0.0,
+    } }
+}
+
+pub fn error_response(status: u16, message: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(basalt.serve.error_json(message, "invalid_request_error", .None, .None)) }
+}
+
+pub fn completion(id: u64, model: str, tokens: Vec<i32>, prompt_count: u64, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "cmpl-$id")
+    w.field_str("object", "text_completion")
+    w.field_str("model", model)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("text")
+    w.null()
+    w.key("token_ids")
+    w.begin_array()
+    for t in tokens { w.i64(t.to_i64()) }
+    w.end_array()
+    w.field_str("finish_reason", basalt.serve.finish_reason(reason, false))
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.value(std.json.Value.parse(basalt.serve.usage_json(basalt.serve.Usage { prompt_tokens: prompt_count, completion_tokens: tokens.len(), cached_tokens: 0, reasoning_tokens: 0 })) ?? .Null)
+    w.end_object()
+    w.finish()
+}

@@ -1,5 +1,34 @@
 namespace basalt.program.cli
 
+test "command flags override defaults and reject conflicting input" {
+    let args: Vec<str> = ["basalt", "generate", "--model", "tiny.gguf", "--tokens", "1,2", "--max-new", "3", "--kv-pool", "--token-ids"]
+    let o = parse_args(args.view_of())?
+    assert o.max_new == 3
+    assert o.kv_pool && o.token_ids
+    assert o.tokens.len() == 2
+    assert (try { parse_args(["basalt", "generate", "--tokens", "1", "--prompt", "hello"]) }).is_err()
+    assert (try { parse_args(["basalt", "generate", "--gpu", "0"]) }).is_err()
+}
+
+test "config version and engine values are validated" {
+    let o = config_defaults("{\"version\":2,\"model\":{\"path\":\"a.gguf\"},\"engine\":{\"max-context\":512,\"max-running\":2,\"kv-pool\":true}}")?
+    assert o.model == "a.gguf"
+    assert o.max_context == 512 && o.max_running == 2 && o.kv_pool
+    assert (try { config_defaults("{\"version\":1}") }).is_err()
+    assert (try { config_defaults("{\"version\":2,\"rogue\":5}") }).is_err()
+}
+
+test "CPU load request preserves explicit context and KV pool" {
+    let o = defaults()
+    o.max_context = 4096
+    o.max_running = 3
+    o.kv_pool = true
+    let req = load_request(o)
+    assert req.max_context == 4096 && req.sessions == 3 && req.kv_pool
+    assert req.gpus.mode == .One
+    assert req.rope.ext_factor == -1.0 && req.route.tail_skip == -1
+}
+
 test "all twelve release shapes are registered" {
     assert shapes().len() == 12
     let id = identify("glm5-next", 46, 4096, 288)

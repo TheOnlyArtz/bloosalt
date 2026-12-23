@@ -1,0 +1,140 @@
+namespace basalt.vision
+
+/// Decode validated PNG, baseline JPEG and Netpbm sources with the pure Blood image codec.
+/// The codec validates zlib checksums, JPEG entropy and raster extents before publishing pixels.
+/// A zero alpha byte composites to the supplied background; nonzero alpha is rounded to nearest.
+pub fn decode_image(data: [u8], max_pixels: u64, background: [u8]) -> Image fails { basalt.core.EngineError } {
+    if background.len() != 3 || max_pixels == 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "image", message: "invalid pixel cap or background" }
+    }
+    let caps = image.Caps { max_pixels, max_chunks: 4096 }
+    let rgba: Vec<u8> = []
+    let _ = image.decode_into(data, caps, mut rgba) catch {
+        _ => fail basalt.core.EngineError.Malformed { area: "image", message: "invalid or oversized raster" }
+    }
+    let dimensions = raster_dimensions(data)?
+    let (w, h) = dimensions
+    if w == 0 || h == 0 || h > max_pixels / w || w * h > std.u64.MAX / 4 || rgba.len() != w * h * 4 {
+        fail basalt.core.EngineError.Malformed { area: "image", message: "decoded dimensions disagree with raster" }
+    }
+    let rgb: Vec<u8> = []
+    for i in 0..w * h {
+        let a = rgba[4 * i + 3].to_u64()
+        for c in 0..3 {
+            rgb.push(((rgba[4 * i + c].to_u64() * a + background[c].to_u64() * (255 - a) + 127) / 255).to_u8())
+        }
+    }
+    orient(Image { w, h, rgb }, jpeg_orientation(data))
+}
+
+priv fn raster_dimensions(data: [u8]) -> (u64, u64) fails { basalt.core.EngineError } {
+    if data.len() >= 24 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 {
+        return (std.bytes.load_u32_be(data, 16).to_u64(), std.bytes.load_u32_be(data, 20).to_u64())
+    }
+    if data.len() >= 2 && data[0] == 255 && data[1] == 216 {
+        let at: u64 = 2
+        while at + 4 <= data.len() {
+            if data[at] != 255 { break }
+            let marker = data[at + 1]
+            if marker == 255 { at += 1; continue }
+            if marker == 216 || marker == 217 || marker == 218 { break }
+            let len = data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+            if len < 2 || len > data.len() - at - 2 { break }
+            if (marker == 192 || marker == 193 || marker == 194) && len >= 7 {
+                return ((data[at + 7].to_u64() * 256 + data[at + 8].to_u64()),
+                    (data[at + 5].to_u64() * 256 + data[at + 6].to_u64()))
+            }
+            at += 2 + len
+        }
+    }
+    if data.len() >= 2 && data[0] == 'P' {
+        let (w, at) = netpbm_number(data, 2)?
+        let (h, _) = netpbm_number(data, at)?
+        return (w, h)
+    }
+    fail basalt.core.EngineError.Unsupported { feature: "image format dimensions" }
+}
+
+priv fn netpbm_number(data: [u8], mut at: u64) -> (u64, u64) fails { basalt.core.EngineError } {
+    while at < data.len() {
+        if data[at] == '#' { while at < data.len() && data[at] != 10 { at += 1 } }
+        else if data[at] == 32 || data[at] == 10 || data[at] == 13 || data[at] == 9 { at += 1 }
+        else { break }
+    }
+    let n: u64 = 0
+    let start = at
+    while at < data.len() && data[at] >= 48 && data[at] <= 57 {
+        let digit = (data[at] - 48).to_u64()
+        if n > (std.u64.MAX - digit) / 10 { break }
+        n = n * 10 + digit
+        at += 1
+    }
+    if at == start { fail basalt.core.EngineError.Malformed { area: "image", message: "invalid Netpbm header" } }
+    (n, at)
+}
+
+/// Reads TIFF EXIF orientation without trusting offsets beyond the APP1 segment.
+priv fn jpeg_orientation(data: [u8]) -> u64 {
+    if data.len() < 4 || data[0] != 255 || data[1] != 216 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= data.len() && data[at] == 255 {
+        let tag = data[at + 1]
+        if tag == 218 || tag == 217 { break }
+        let size = data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+        if size < 2 || size > data.len() - at - 2 { break }
+        let begin = at + 4
+        let end = at + 2 + size
+        if tag == 225 && begin + 14 <= end && std.bytes.eq(data[begin..begin + 6], b"Exif\x00\x00") {
+            let t = begin + 6
+            let little = data[t] == 73 && data[t + 1] == 73
+            let big = data[t] == 77 && data[t + 1] == 77
+            if !little && !big { return 1 }
+            let off = exif_u32(data, t + 4, little).to_u64()
+            if off > end - t || off > end - t - 2 { return 1 }
+            let ifd = t + off
+            let count = exif_u16(data, ifd, little).to_u64()
+            for i in 0..count {
+                if i > (end - ifd - 2) / 12 { break }
+                let entry = ifd + 2 + i * 12
+                if entry + 12 > end { break }
+                if exif_u16(data, entry, little) == 274 && exif_u16(data, entry + 2, little) == 3 &&
+                    exif_u32(data, entry + 4, little) == 1 {
+                    let value = exif_u16(data, entry + 8, little).to_u64()
+                    if value >= 1 && value <= 8 { return value }
+                }
+            }
+        }
+        at = end
+    }
+    1
+}
+priv fn exif_u16(data: [u8], at: u64, little: bool) -> u16 {
+    if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }
+}
+priv fn exif_u32(data: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u32_le(data, at) } else { std.bytes.load_u32_be(data, at) }
+}
+
+pub fn orient(src: Image, orientation: u64) -> Image {
+    if orientation < 2 || orientation > 8 { return Image { w: src.w, h: src.h, rgb: src.rgb.clone() } }
+    let swap = orientation >= 5
+    let w = if swap { src.h } else { src.w }
+    let h = if swap { src.w } else { src.h }
+    let rgb: Vec<u8> = [0 for _ in 0..src.rgb.len()]
+    for y in 0..h {
+        for x in 0..w {
+            let sx = match orientation {
+                2 => src.w - 1 - x, 3 => src.w - 1 - x, 4 => x,
+                5 => y, 6 => y, 7 => src.w - 1 - y, 8 => src.w - 1 - y,
+                _ => x
+            }
+            let sy = match orientation {
+                2 => y, 3 => src.h - 1 - y, 4 => src.h - 1 - y,
+                5 => x, 6 => src.h - 1 - x, 7 => src.h - 1 - x, 8 => x,
+                _ => y
+            }
+            for c in 0..3 { rgb[(y * w + x) * 3 + c] = src.rgb[(sy * src.w + sx) * 3 + c] }
+        }
+    }
+    Image { w, h, rgb }
+}

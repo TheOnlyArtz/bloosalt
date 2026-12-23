@@ -1,0 +1,54 @@
+namespace basalt.vision
+
+pub enum ContainerKind { Mp4, Matroska }
+pub struct ContainerProbe { pub kind: ContainerKind, pub payload_offset: u64, pub payload_bytes: u64 }
+
+/// Bounds-check the top-level box/EBML structure before handing frames to a decoder.
+/// This is a container probe, not a compressed-video decoder.
+pub fn probe_container(data: [u8]) -> ContainerProbe fails { basalt.core.EngineError } {
+    if data.len() >= 8 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p' {
+        let at: u64 = 0
+        let media: u64 = 0
+        let length: u64 = 0
+        while at + 8 <= data.len() {
+            let size = std.bytes.load_u32_be(data, at).to_u64()
+            if size < 8 || size > data.len() - at { break }
+            if data[at + 4] == 'm' && data[at + 5] == 'd' && data[at + 6] == 'a' && data[at + 7] == 't' {
+                media = at + 8
+                length = size - 8
+            }
+            at += size
+        }
+        if at == data.len() && length > 0 { return ContainerProbe { kind: .Mp4, payload_offset: media, payload_bytes: length } }
+    }
+    if data.len() >= 5 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+        let at: u64 = 4
+        let size = ebml_size(data, mut at)?
+        if size > data.len() - at { fail basalt.core.EngineError.Malformed { area: "video", message: "EBML header truncated" } }
+        at += size
+        if at + 5 > data.len() || data[at] != 0x18 || data[at + 1] != 0x53 || data[at + 2] != 0x80 || data[at + 3] != 0x67 {
+            fail basalt.core.EngineError.Malformed { area: "video", message: "missing Matroska segment" }
+        }
+        at += 4
+        let segment = ebml_size(data, mut at)?
+        if segment > data.len() - at || segment == 0 {
+            fail basalt.core.EngineError.Malformed { area: "video", message: "segment truncated" }
+        }
+        return ContainerProbe { kind: .Matroska, payload_offset: at, payload_bytes: segment }
+    }
+    fail basalt.core.EngineError.Malformed { area: "video", message: "unrecognized or truncated container" }
+}
+priv fn ebml_size(data: [u8], mut at: u64) -> u64 fails { basalt.core.EngineError } {
+    if at >= data.len() || data[at] == 0 { fail basalt.core.EngineError.Malformed { area: "video", message: "invalid EBML size" } }
+    let mask: u8 = 128
+    let count: u64 = 1
+    while data[at] & mask == 0 { mask >>= 1; count += 1 }
+    if count > 8 || count > data.len() - at { fail basalt.core.EngineError.Malformed { area: "video", message: "invalid EBML length" } }
+    let size = (data[at] & (mask - 1)).to_u64()
+    for i in 1..count { size = size * 256 + data[at + i].to_u64() }
+    at += count
+    let sentinel: u64 = 1
+    for _ in 0..count * 7 { sentinel *= 2 }
+    if size == sentinel - 1 { fail basalt.core.EngineError.Malformed { area: "video", message: "unbounded EBML size" } }
+    size
+}

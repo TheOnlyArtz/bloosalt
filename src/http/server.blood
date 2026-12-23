@@ -1,0 +1,159 @@
+namespace basalt.http
+
+pub struct ServerState {
+    pub engine: basalt.scheduler.Engine,
+    pub config: basalt.serve.ServerConfig,
+    pub completed: u64,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+}
+
+priv fn json(status: u16, body: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(body) }
+}
+
+priv fn bad(status: u16, message: str) -> http.Response { basalt.serve.api.error_response(status, message) }
+
+priv fn host_ok(host: str, expected: str, port: u16) -> bool {
+    host == expected || host == "$expected:$port" ||
+        (expected == "127.0.0.1" && (host == "localhost" || host == "localhost:$port"))
+}
+
+priv fn engine_error(e: basalt.core.EngineError) -> http.Response {
+    match e {
+        .InvalidConfig { field, message } => bad(422, "$field: $message"),
+        .Malformed { area, message } => bad(400, "$area: $message"),
+        .NotFound { resource } => bad(404, resource),
+        .Refused { message } => bad(429, message),
+        .Unsupported { feature } => bad(501, feature),
+        .Http { status, message } => bad(status, message),
+        .Overflow { operation } => bad(422, "overflow: $operation"),
+        .Tokenizer { message } | .Grammar { message } => bad(422, message),
+        .Device { message } => bad(503, message),
+        .Io { path, message } => bad(503, "$path: $message"),
+        .Internal { message } => bad(500, message),
+    }
+}
+
+/// The lock spans a bounded generation. No request may interleave a tick with
+/// another request's event drain: events are owned by the submitting request.
+priv fn generate(mut state: ServerState, body: std.json.Value) -> http.Response {
+    let parsed = try basalt.serve.api.parse_generation(body, state.engine.context)
+    let g = match parsed { .Ok(value) => value, .Err(e) => return bad(e.status, e.message) }
+    let prompt_count = g.tokens.len()
+    let id = match try basalt.scheduler.submit_limited(mut state.engine, g.tokens, g.sampling, g.maximum) {
+        .Ok(n) => n, .Err(e) => return engine_error(e),
+    }
+    let tokens: Vec<i32> = []
+    let reason = "stop"
+    let done = false
+    let budget = (prompt_count.to_i64() + g.maximum + 1) * (state.engine.slots.capacity.to_i64() + 1) * 4
+    for _round in 0..budget {
+        match try basalt.scheduler.tick(mut state.engine) {
+            .Err(e) => { basalt.scheduler.cancel(mut state.engine, id); return engine_error(e) },
+            .Ok(_) => (),
+        }
+        for event in basalt.scheduler.drain(mut state.engine) {
+            if event.id != id { continue }
+            match event.kind {
+                .Token => { if event.token is .Some(token) { tokens.push(token) } },
+                .Done => { reason = event.detail; done = true },
+                .Error => { basalt.scheduler.cancel(mut state.engine, id); return bad(503, event.detail) },
+                _ => (),
+            }
+        }
+        if done { break }
+    }
+    if !done { basalt.scheduler.cancel(mut state.engine, id); return bad(503, "generation did not complete within the round budget") }
+    state.completed += 1
+    state.prompt_tokens += prompt_count
+    state.generated_tokens += tokens.len()
+    let payload = basalt.serve.api.completion(id, g.model, tokens, prompt_count, reason)
+    if g.stream {
+        // The buffered App transport sends frames as one finite event-stream body.
+        // Disconnect during a tick closes the response, but cannot preempt a CPU kernel.
+        let framed = basalt.serve.sse_data(payload)
+        framed.push(basalt.serve.sse_done())
+        http.Response { status: 200, content_type: "text/event-stream", headers: "Cache-Control: no-cache\r\n", body: .Text(framed) }
+    } else { json(200, payload) }
+}
+
+priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/api/health", 1)?
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/v1/models", 2)?
+        b.add(.Get, "/v1/status", 3)?
+        b.add(.Get, "/slots", 4)?
+        b.add(.Get, "/metrics", 5)?
+        b.add(.Get, "/", 6)?
+        b.add(.Post, "/v1/completions", 7)?
+        b.add(.Post, "/v1/chat/completions", 8)?
+        b.add(.Post, "/v1/messages", 9)?
+        b.add(.Post, "/v1/responses", 10)?
+        b.add(.Get, "/v1/vram", 11)?
+        b.add(.Get, "/api/totals", 12)?
+        b.add(.Get, "/api/pricing", 13)?
+        b.add(.Post, "/v1/load", 14)?
+        b.add(.Post, "/v1/unload", 14)?
+        b.add(.Post, "/v1/reload", 14)?
+        b.add(.Post, "/v1/lend", 14)?
+        b.add(.Post, "/tokenize", 14)?
+        b.add(.Post, "/detokenize", 14)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer.into_json_error() }
+        let gate = std.sync.Shared.with_mutex(state, { st =>
+            basalt.serve.admission_status(host_ok(req.header("Host") ?? "", st.config.host, st.config.port),
+                basalt.serve.authorized(st.config.api_key, req.header("Authorization") ?? "", req.header("X-API-Key") ?? ""),
+                req.body_bytes().len(), st.config.max_payload_bytes)
+        })
+        if gate != 200 { return bad(gate, "request rejected by server policy") }
+        match req.route_id() {
+            1 => json(200, "{\"status\":\"ok\"}"),
+            2 => json(200, "{\"object\":\"list\",\"data\":[{\"id\":\"basalt\",\"object\":\"model\",\"owned_by\":\"basalt\"}]}"),
+            3 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"status\":\"ready\",\"slots\":${st.engine.slots.capacity}}") }),
+            4 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"capacity\":${st.engine.slots.capacity},\"requests\":${st.engine.slots.requests.len()}}") }),
+            5 => std.sync.Shared.with_mutex(state, { st => http.Response.text(200, "basalt_requests_total ${st.completed}\nbasalt_generated_tokens_total ${st.generated_tokens}\n") }),
+            6 => http.Response.text(200, "Basalt inference server. GET /v1/status for availability.\n"),
+            7 => {
+                if req.body_bytes().len() == 0 { return bad(400, "empty request") }
+                let text = std.bytes.to_str(req.body_bytes()) ?? return bad(400, "body must be UTF-8")
+                let body = std.json.Value.parse(text) ?? return bad(400, "body must be JSON")
+                std.sync.Shared.with_mutex(state, { mut st => generate(mut st, body) })
+            },
+            8 | 9 | 10 => bad(501, "chat, messages and responses require a loaded tokenizer and dialect formatter"),
+            11 => bad(501, "VRAM telemetry unavailable for CPU backend"),
+            12 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"requests\":${st.completed},\"prompt_tokens\":${st.prompt_tokens},\"completion_tokens\":${st.generated_tokens}}") }),
+            13 => json(200, "{\"input\":0,\"output\":0}"),
+            14 => bad(501, "runtime model management and tokenization require the loader service"),
+            _ => bad(404, "route not found"),
+        }
+    }
+}
+
+/// Serve only explicit loopback addresses; non-loopback binding needs an
+/// authenticated deployment and a separately configured listener.
+pub fn serve(mut engine: basalt.scheduler.Engine, addr: str) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+    let cfg = basalt.serve.ServerConfig.defaults()
+    if addr != "127.0.0.1:8095" {
+        fail basalt.core.EngineError.InvalidConfig { field: "addr", message: "use serve_config to select a loopback port" }
+    }
+    serve_config(mut engine, cfg)?
+}
+
+pub fn serve_config(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+        fail basalt.core.EngineError.InvalidConfig { field: "host", message: "only loopback is supported by this listener" }
+    }
+    if cfg.port == 0 || cfg.max_payload_bytes == 0 { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "port and body limit must be positive" } }
+    let state = std.sync.Shared.new_mutex(ServerState { engine: move engine, config: cfg, completed: 0, prompt_tokens: 0, generated_tokens: 0 })
+    provide { Server(state) } {
+        match try http.serve(cfg.port) {
+            .Ok(_) => (),
+            .Err(_) => fail basalt.core.EngineError.Http { status: 503, message: "HTTP listener failed" },
+        }
+    }
+}

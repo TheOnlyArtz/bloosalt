@@ -1,0 +1,145 @@
+namespace basalt.vision
+
+/// Row-major CPU vision tower weights; each block is prevalidated before any output is returned.
+/// Matrix shapes: patch [hidden,input], qkv [3*hidden,hidden], output [hidden,hidden],
+/// up [feed,hidden], down [hidden,feed], projector [project,merge*merge*hidden].
+pub struct Tower {
+    pub hidden: u64,
+    pub input: u64,
+    pub heads: u64,
+    pub feed: u64,
+    pub project: u64,
+    pub merge: u64,
+    pub patch_weight: Vec<f32>,
+    pub patch_bias: Vec<f32>,
+    pub positions: Vec<f32>,
+    pub blocks: Vec<VisionBlock>,
+    pub post_weight: Vec<f32>,
+    pub post_bias: Vec<f32>,
+    pub projector: Vec<f32>,
+    pub projector_bias: Vec<f32>,
+}
+pub struct VisionBlock {
+    pub norm1: Vec<f32>,
+    pub norm1_bias: Vec<f32>,
+    pub qkv: Vec<f32>,
+    pub qkv_bias: Vec<f32>,
+    pub output: Vec<f32>,
+    pub output_bias: Vec<f32>,
+    pub norm2: Vec<f32>,
+    pub norm2_bias: Vec<f32>,
+    pub up: Vec<f32>,
+    pub up_bias: Vec<f32>,
+    pub down: Vec<f32>,
+    pub down_bias: Vec<f32>,
+}
+pub struct Encoded {
+    pub values: Vec<f32>,
+    pub rows: u64,
+    pub nx: u64,
+    pub ny: u64,
+}
+priv fn malformed() -> basalt.core.EngineError {
+    basalt.core.EngineError.Malformed { area: "vision encoder", message: "invalid weight shape or patch grid" }
+}
+priv fn linear(x: [f32], weight: [f32], bias: [f32], rows: u64, input: u64, output: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in 0..rows * output]
+    for r in 0..rows {
+        for o in 0..output {
+            let sum = bias[o]
+            for k in 0..input { sum += x[r * input + k] * weight[o * input + k] }
+            out[r * output + o] = sum
+        }
+    }
+    out
+}
+priv fn layer_norm(x: [f32], weight: [f32], bias: [f32], rows: u64, width: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in 0..x.len()]
+    for r in 0..rows {
+        let mean = 0.0f32
+        for j in 0..width { mean += x[r * width + j] }
+        mean /= width.to_f32()
+        let variance = 0.0f32
+        for j in 0..width { let d = x[r * width + j] - mean; variance += d * d }
+        let scale = 1.0f32 / std.f32.sqrt(variance / width.to_f32() + 0.00001)
+        for j in 0..width { out[r * width + j] = (x[r * width + j] - mean) * scale * weight[j] + bias[j] }
+    }
+    out
+}
+/// Attention uses a stable per-query softmax, with no masking for a complete image.
+priv fn self_attention(qkv: [f32], rows: u64, width: u64, heads: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in 0..rows * width]
+    let dim = width / heads
+    for head in 0..heads {
+        for q in 0..rows {
+            let scores: Vec<f32> = []
+            let largest = -3.402823466e38f32
+            for k in 0..rows {
+                let dot = 0.0f32
+                for d in 0..dim { dot += qkv[q * width * 3 + head * dim + d] * qkv[k * width * 3 + width + head * dim + d] }
+                let score = dot / std.f32.sqrt(dim.to_f32())
+                scores.push(score)
+                if score > largest { largest = score }
+            }
+            let denom = 0.0f32
+            for k in 0..rows { scores[k] = std.f32.exp(scores[k] - largest); denom += scores[k] }
+            for d in 0..dim {
+                let sum = 0.0f32
+                for k in 0..rows { sum += scores[k] * qkv[k * width * 3 + width * 2 + head * dim + d] }
+                out[q * width + head * dim + d] = sum / denom
+            }
+        }
+    }
+    out
+}
+
+/// Runs patch embedding, position table, transformer blocks, post norm and merged projection.
+/// `patches` follows patchify's merge-cell-major order; no session is mutated on failure.
+pub fn encode(tower: Tower, patches: [f32], nx: u64, ny: u64) -> Encoded fails { basalt.core.EngineError } {
+    let h = tower.hidden
+    let m = tower.merge
+    if h == 0 || tower.input == 0 || tower.heads == 0 || h % tower.heads != 0 ||
+        tower.feed == 0 || tower.project == 0 || m == 0 || nx == 0 || ny == 0 ||
+        nx > std.u64.MAX / ny || m > std.u64.MAX / m { fail malformed() }
+    let cells = nx * ny
+    if cells > std.u64.MAX / (m * m) { fail malformed() }
+    let rows = cells * m * m
+    if h > std.u64.MAX / 3 { fail malformed() }
+    if rows > std.u64.MAX / tower.input || rows > std.u64.MAX / (3 * h) ||
+        h > std.u64.MAX / h / 3 ||
+        tower.feed > std.u64.MAX / h || m * m > std.u64.MAX / h ||
+        tower.project > std.u64.MAX / (m * m * h) { fail malformed() }
+    if patches.len() != rows * tower.input || tower.patch_weight.len() != h * tower.input ||
+        tower.patch_bias.len() != h || tower.positions.len() != rows * h ||
+        tower.post_weight.len() != h || tower.post_bias.len() != h ||
+        tower.projector.len() != tower.project * m * m * h || tower.projector_bias.len() != tower.project {
+        fail malformed()
+    }
+    for b in tower.blocks {
+        if b.norm1.len() != h || b.norm1_bias.len() != h || b.norm2.len() != h || b.norm2_bias.len() != h ||
+            b.qkv.len() != 3 * h * h || b.qkv_bias.len() != 3 * h ||
+            b.output.len() != h * h || b.output_bias.len() != h ||
+            b.up.len() != tower.feed * h || b.up_bias.len() != tower.feed ||
+            b.down.len() != h * tower.feed || b.down_bias.len() != h { fail malformed() }
+    }
+    let x = linear(patches, tower.patch_weight, tower.patch_bias, rows, tower.input, h)
+    for i in 0..x.len() { x[i] += tower.positions[i] }
+    for b in tower.blocks {
+        let norm = layer_norm(x, b.norm1, b.norm1_bias, rows, h)
+        let qkv = linear(norm, b.qkv, b.qkv_bias, rows, h, 3 * h)
+        let attended = self_attention(qkv, rows, h, tower.heads)
+        let attention_out = linear(attended, b.output, b.output_bias, rows, h, h)
+        for i in 0..x.len() { x[i] += attention_out[i] }
+        let norm2 = layer_norm(x, b.norm2, b.norm2_bias, rows, h)
+        let up = linear(norm2, b.up, b.up_bias, rows, h, tower.feed)
+        for i in 0..up.len() {
+            let v = up[i]
+            up[i] = 0.5 * v * (1.0 + std.f32.tanh(0.79788456 * (v + 0.044715 * v * v * v)))
+        }
+        let down = linear(up, b.down, b.down_bias, rows, tower.feed, h)
+        for i in 0..x.len() { x[i] += down[i] }
+    }
+    let normalized = layer_norm(x, tower.post_weight, tower.post_bias, rows, h)
+    let values = linear(normalized, tower.projector, tower.projector_bias, cells, m * m * h, tower.project)
+    Encoded { values, rows: cells, nx, ny }
+}

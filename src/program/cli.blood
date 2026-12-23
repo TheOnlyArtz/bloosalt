@@ -5,12 +5,16 @@ pub struct Options {
     pub max_context: i64, pub greedy: bool, pub seed: u64,
     pub top_k: i32, pub top_p: f64, pub temperature: f64,
     pub stop_eos: bool, pub eos_ids: Vec<i32>, pub gpu_plan: bool,
-    pub gpu: str, pub gpu_mode: str, pub kv: str, pub max_running: i32
+    pub gpu: str, pub gpu_mode: str, pub kv: str, pub max_running: i32,
+    pub prompt: str, pub prompt_file: str, pub config: str, pub token_ids: bool,
+    pub min_p: f64, pub repeat_penalty: f64, pub runs: i32, pub kv_pool: bool
 }
 pub fn defaults() -> Options {
     Options { command: "generate", model: "", tokens: [], max_new: 16, max_context: 8192,
         greedy: true, seed: 0, top_k: 20, top_p: 0.95, temperature: 1.0,
-        stop_eos: false, eos_ids: [], gpu_plan: false, gpu: "", gpu_mode: "", kv: "", max_running: 0 }
+        stop_eos: false, eos_ids: [], gpu_plan: false, gpu: "", gpu_mode: "", kv: "", max_running: 0,
+        prompt: "", prompt_file: "", config: "", token_ids: false, min_p: 0.0, repeat_penalty: 1.0,
+        runs: 1, kv_pool: false }
 }
 priv fn number(flag: str, raw: str) -> i64 fails { basalt.core.EngineError } {
     try { std.num.parse_i64(raw) } catch {
@@ -28,7 +32,11 @@ priv fn fraction(flag: str, raw: str, zero: bool) -> f64 fails { basalt.core.Eng
 }
 /// Argument values are consumed atomically: unknown flags and missing values are usage errors.
 pub fn parse_args(args: [str]) -> Options fails { basalt.core.EngineError } {
-    let o = defaults()
+    parse_args_with(args, defaults())
+}
+
+pub fn parse_args_with(args: [str], base: Options) -> Options fails { basalt.core.EngineError } {
+    let o = base.clone()
     let i: u64 = 1
     if i < args.len && !args[i].starts_with("-") {
         o.command = args[i].clone()
@@ -36,6 +44,8 @@ pub fn parse_args(args: [str]) -> Options fails { basalt.core.EngineError } {
     }
     while i < args.len {
         let flag = args[i]
+        if flag == "--token-ids" { o.token_ids = true; i += 1; continue }
+        if flag == "--kv-pool" { o.kv_pool = true; i += 1; continue }
         if flag == "--gpu-plan" {
             o.gpu_plan = true
             i += 1
@@ -55,6 +65,20 @@ pub fn parse_args(args: [str]) -> Options fails { basalt.core.EngineError } {
         let raw = args[i + 1]
         match flag {
             "--model" => o.model = raw.clone(),
+            "--config" => o.config = raw.clone(),
+            "--prompt" => o.prompt = raw.clone(),
+            "--prompt-file" => o.prompt_file = raw.clone(),
+            "--min-p" => o.min_p = fraction(flag, raw, true)?,
+            "--repeat-penalty" => {
+                let n = try { std.num.parse_f64(raw) } catch { _ => fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "expected positive number" } }
+                if !n.is_finite() || n <= 0.0 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "expected positive number" } }
+                o.repeat_penalty = n
+            },
+            "--runs" => {
+                let n = number(flag, raw)?
+                if n < 1 || n > 100000 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "runs out of range" } }
+                o.runs = n.to_i32()
+            },
             "--tokens" => {
                 if o.tokens.len() > 0 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "supply one token input only" } }
                 o.tokens = parse_token_list(raw)?
@@ -96,6 +120,15 @@ pub fn parse_args(args: [str]) -> Options fails { basalt.core.EngineError } {
         }
         i += 2
     }
+    if o.command != "generate" && o.command != "bench" && o.command != "probe" && o.command != "quality" && o.command != "serve" {
+        fail basalt.core.EngineError.InvalidConfig { field: "command", message: "unknown command" }
+    }
+    if o.prompt != "" && o.prompt_file != "" || o.tokens.len() > 0 && (o.prompt != "" || o.prompt_file != "") {
+        fail basalt.core.EngineError.InvalidConfig { field: "prompt", message: "select exactly one input source" }
+    }
+    if o.gpu != "" && o.gpu != "cpu" || o.gpu_mode != "" && o.gpu_mode != "one" {
+        fail basalt.core.EngineError.Unsupported { feature: "GPU backend is unavailable; select --gpu cpu" }
+    }
     if o.max_new < 0 || o.max_context <= 0 || o.top_k < 0 || o.max_running < 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "numeric", message: "negative count or nonpositive context" }
     }
@@ -112,12 +145,30 @@ priv fn emit(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } {
     if args.len() <= 1 || args[1] == "--help" || args[1] == "-h" {
         return emit("basalt generate --model FILE.basalt --tokens LIST [--max-new N]\nbasalt serve --config FILE\nbasalt bench|probe|quality --model FILE.basalt\n")
     }
     if args[1] == "--version" { return emit("basalt Blood rewrite\n") }
-    let options = try { parse_args(args.view_of()) } catch {
+    let config_path = ""
+    for i in 1..args.len() {
+        if args[i] == "--config" && i + 1 < args.len() { config_path = args[i + 1].clone() }
+    }
+    let base = if config_path == "" { defaults() } else {
+        let text = try { std.sys.Fs.read_text(config_path) } catch {
+            _ => {
+                std.sys.Stdio.eprintln("basalt: cannot read config $config_path")
+                return 2
+            }
+        }
+        try { config_defaults(text) } catch {
+            _ => {
+                std.sys.Stdio.eprintln("basalt: invalid config $config_path")
+                return 2
+            }
+        }
+    }
+    let options = try { parse_args_with(args.view_of(), base) } catch {
         basalt.core.EngineError.InvalidConfig { field, message } => {
             std.sys.Stdio.eprintln("basalt: $field: $message")
             return 2
@@ -126,6 +177,11 @@ pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             std.sys.Stdio.eprintln("basalt: invalid arguments")
             return 2
         }
+    }
+    if options.model.len() == 0 && options.command == "serve" && config_path != "" {
+        let text = std.sys.Fs.read_text(config_path) catch { _ => return 2 }
+        let cfg = basalt.serve.parse_config(text) catch { _ => return 2 }
+        if cfg.models.len() > 0 { options.model = cfg.models[0].path.clone() }
     }
     if options.model.len() == 0 {
         std.sys.Stdio.eprintln("basalt ${options.command}: --model FILE.basalt is required")
@@ -137,16 +193,15 @@ pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             return 1
         }
     }
-    let id = identify_file(file)
-    if !id.known {
-        std.sys.Stdio.eprintln("basalt: model geometry or architecture is not registered")
-        return 2
+    let outcome = try { run_model(move file, options) } catch {
+        basalt.core.EngineError.InvalidConfig { field, message } => {
+            std.sys.Stdio.eprintln("basalt: $field: $message")
+            return 2
+        },
+        _ => {
+            std.sys.Stdio.eprintln("basalt: model execution failed")
+            return 1
+        }
     }
-    std.sys.Stdio.eprintln("basalt: loaded ${id.model}")
-    if options.command == "generate" && options.tokens.len() == 0 {
-        std.sys.Stdio.eprintln("basalt generate: --tokens LIST is required")
-        return 2
-    }
-    std.sys.Stdio.eprintln("basalt: generation requires the scheduler's token-drain interface")
-    1
+    outcome
 }

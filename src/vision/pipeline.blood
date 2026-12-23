@@ -1,0 +1,43 @@
+namespace basalt.vision
+
+pub enum VisionFamily { QwenVl, FlashNext, Gemma4, Inkling, Hy4, DeepSeek, Ernie }
+pub struct Prepared {
+    pub patches: Vec<f32>,
+    pub canvas: Size,
+    pub nx: u64,
+    pub ny: u64,
+    pub rows: u64,
+}
+
+/// A checked, model-specific staging boundary: callers commit embeddings only after success.
+pub fn prepare_image(data: [u8], family: VisionFamily, max_pixels: u64) -> Prepared fails { basalt.core.EngineError } {
+    let background: Vec<u8> = [255, 255, 255]
+    let picture = decode_image(data, max_pixels, background)?
+    let geometry = match family {
+        .Gemma4 => Geometry { patch: 14, merge: 1, min_tokens: 1, max_tokens: 4096 },
+        .Hy4 => Geometry { patch: 16, merge: 2, min_tokens: 1, max_tokens: 4096 },
+        .Inkling => Geometry { patch: 16, merge: 2, min_tokens: 1, max_tokens: 4096 },
+        .DeepSeek => Geometry { patch: 16, merge: 2, min_tokens: 1, max_tokens: 4096 },
+        .Ernie => Geometry { patch: 16, merge: 2, min_tokens: 1, max_tokens: 4096 },
+        _ => Geometry.default()
+    }
+    let size = fit_size(picture.w, picture.h, geometry)
+    if size.w == 0 || size.h == 0 || size.w > std.u64.MAX / size.h ||
+        size.w * size.h > max_pixels || size.w * size.h > std.u64.MAX / 3 {
+        fail basalt.core.EngineError.Refused { message: "resized image exceeds pixel budget" }
+    }
+    let resized = resize_bicubic_to(picture, size.w, size.h)
+    let planar = normalize_planar(resized)
+    let patches = patchify(planar, size, geometry)
+    let nx = size.w / (geometry.patch * geometry.merge)
+    let ny = size.h / (geometry.patch * geometry.merge)
+    if patches.len() != size.w * size.h * 3 || nx == 0 || ny == 0 {
+        fail basalt.core.EngineError.Malformed { area: "image", message: "patchification failed" }
+    }
+    Prepared { patches, canvas: size, nx, ny, rows: nx * ny }
+}
+
+pub fn encode_image(tower: Tower, data: [u8], family: VisionFamily, max_pixels: u64) -> Encoded fails { basalt.core.EngineError } {
+    let prepared = prepare_image(data, family, max_pixels)?
+    encode(tower, prepared.patches, prepared.nx, prepared.ny)?
+}
