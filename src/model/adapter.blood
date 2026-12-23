@@ -1,0 +1,48 @@
+namespace basalt.model
+
+/// Affine tagged ownership: no model namespace refers to another model namespace.
+pub enum LoadedModel {
+    Qwen4Exp(basalt.models.qwen4exp.Model)
+    Qwen35(basalt.models.qwen35.Model)
+    Qwen36(basalt.models.qwen35.Model)
+    Qwen38(basalt.models.qwen35.Model)
+    DeepSeek41(basalt.models.deepseek41.Model)
+    Hy4Flash(basalt.models.hy4flash.Model)
+    Inkling2(basalt.models.inkling2.Model)
+    Ernie55(basalt.models.ernie55.Model)
+    Gemma4(basalt.models.gemma4.Model)
+    Glm5Next(basalt.models.glm5next.Model)
+}
+pub enum SessionState {
+    Qwen4Exp(basalt.models.qwen4exp.Session)
+    Qwen35(basalt.models.qwen35.Session)
+    Qwen36(basalt.models.qwen35.Session)
+    Qwen38(basalt.models.qwen35.Session)
+    DeepSeek41(basalt.models.deepseek41.Session)
+    Hy4Flash(basalt.models.hy4flash.Session)
+    Inkling2(basalt.models.inkling2.Session)
+    Ernie55(basalt.models.ernie55.Session)
+    Gemma4(basalt.models.gemma4.Session)
+    Glm5Next(basalt.models.glm5next.Session)
+}
+@derive(Copy, Eq)
+pub struct ExpertCounts { pub hits: i64, pub lookups: i64, pub offloaded: i64, pub files: i64 }
+@derive(Copy, Eq)
+pub struct CardExperts { pub device: i32, pub slots: i64, pub bytes: u64 }
+pub struct RunningState { pub head: Vec<u8>, pub regions: Vec<basalt.kernels.BufferId>, pub stream: basalt.kernels.StreamId }
+pub struct Drafts { pub ids: Vec<i32>, pub confidence: Vec<f32> }
+pub struct TokenProgress { pub read: i32, pub total: i32 }
+@derive(Copy, Eq)
+pub enum StopDecision { Continue, Stop }
+/// Callbacks are serviced by the scheduler between chunks, not stored in model state.
+pub service SessionEvents {
+    fn progress(update: TokenProgress);
+    fn live(update: TokenProgress);
+    fn stop() -> StopDecision;
+    fn token(id: i32, position: i64);
+    fn draft(id: i32, confidence: f32);
+}
+/// Dispatch implementations live in model/dispatch.blood. A paired model/session is borrowed mutably
+/// for execution; a refusal returns status Refused without modifying the session.
+pub struct ModelAdapter { pub arch: basalt.core.ModelArch, pub desc: basalt.core.ModelDesc, pub tokenizer: basalt.core.TokenizerSpec, pub tokens: basalt.core.TokenNames, pub max_slots: i32 }
+pub fn accepted(result: basalt.core.Result) -> bool { result.status == .Ok }

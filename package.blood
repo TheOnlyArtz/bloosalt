@@ -1,0 +1,17 @@
+Package {
+    name: "basalt"
+    src: "src"
+    entry: "basalt.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "gguf", source: .Blood, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler, .Tty]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

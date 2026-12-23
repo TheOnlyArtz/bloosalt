@@ -1,0 +1,10 @@
+namespace basalt.core
+
+/// Emits exactly one Basalt diagnostic line to stderr; Stdio.eprintln is the epilogue.
+pub fn log(level: LogLevel, area: str, text: str) needs { std.sys.Stdio } {
+    match level {
+        .Debug | .Info => std.sys.Stdio.eprintln("basalt $area: $text"),
+        .Warning => std.sys.Stdio.eprintln("basalt $area: warning: $text"),
+        .Error => std.sys.Stdio.eprintln("basalt $area: error: $text")
+    }
+}

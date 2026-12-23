@@ -1,0 +1,24 @@
+namespace basalt.core
+
+/// Recoverable engine failures; Refused is reserved for unchanged-session admission failures.
+pub enum EngineError {
+    Io { path: str, message: str }
+    Malformed { area: str, message: str }
+    NotFound { resource: str }
+    Refused { message: str }
+    Unsupported { feature: str }
+    Overflow { operation: str }
+    InvalidConfig { field: str, message: str }
+    Http { status: u16, message: str }
+    Tokenizer { message: str }
+    Grammar { message: str }
+    Device { message: str }
+    Internal { message: str }
+}
+pub fn EngineError.status(e: EngineError) -> Status {
+    match e {
+        .Refused { .. } => .Refused,
+        .Unsupported { .. } => .NotImplemented,
+        _ => .Error
+    }
+}

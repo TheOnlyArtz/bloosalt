@@ -1,0 +1,33 @@
+namespace basalt.kernels
+
+@derive(Copy, Eq)
+pub enum MemoryKind { Host, Device, Pinned, Unified }
+@derive(Copy, Eq)
+pub struct BufferId { pub value: u64 }
+@derive(Copy, Eq)
+pub struct StreamId { pub value: u64 }
+pub struct Buffer { pub id: BufferId, pub bytes: u64, pub kind: MemoryKind, pub device: i32 }
+@derive(Copy, Eq)
+pub enum KernelKind { Matmul, QuantMatmul, Rope, Attention, Softmax, RmsNorm, Silu, Gelu, Gather, Scatter, Route, Sample }
+pub struct Kernel { pub kind: KernelKind, pub grid: Vec<u64>, pub block: Vec<u64>, pub scalar: Vec<f32> }
+pub enum Command {
+    Upload { dst: BufferId, offset: u64, data: Vec<u8> }
+    Download { src: BufferId, offset: u64, bytes: u64 }
+    Copy { src: BufferId, dst: BufferId, bytes: u64 }
+    Launch { kernel: Kernel, inputs: Vec<BufferId>, outputs: Vec<BufferId> }
+}
+/// GPU implementations bind these operations to CUDA/other FFI; CPU implementations execute real kernels in Blood.
+/// Failure never permits an out-of-range access or changes the identity of an allocated buffer.
+pub service Backend {
+    fn allocate(bytes: u64, kind: MemoryKind, device: i32) -> Buffer fails { basalt.core.EngineError };
+    fn release(buffer: BufferId) fails { basalt.core.EngineError };
+    fn submit(stream: StreamId, command: Command) -> Vec<u8> fails { basalt.core.EngineError };
+    fn synchronize(stream: StreamId) fails { basalt.core.EngineError };
+    fn available(kind: KernelKind) -> bool;
+}
+/// CPU backend supports every reference compute kernel; no device reservation or FFI is required.
+pub fn cpu_capable(kind: KernelKind) -> bool {
+    match kind {
+        .Matmul | .QuantMatmul | .Rope | .Attention | .Softmax | .RmsNorm | .Silu | .Gelu | .Gather | .Scatter | .Route | .Sample => true
+    }
+}

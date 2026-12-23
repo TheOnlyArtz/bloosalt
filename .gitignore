@@ -1,0 +1,11 @@
+.blood/
+.blood-cache/
+package.lock
+*.exe
+*.pdb
+*.dll
+*.o
+*.obj
+*.so
+*.dylib
+*.log
