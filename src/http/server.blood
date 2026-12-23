@@ -89,26 +89,26 @@ priv fn generate(mut state: ServerState, body: std.json.Value, route: u64) -> ht
 priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
-        b.add(.Get, "/api/health", 1)?
-        b.add(.Get, "/healthz", 1)?
-        b.add(.Get, "/v1/models", 2)?
-        b.add(.Get, "/v1/status", 3)?
-        b.add(.Get, "/slots", 4)?
-        b.add(.Get, "/metrics", 5)?
-        b.add(.Get, "/", 6)?
-        b.add(.Post, "/v1/completions", 7)?
-        b.add(.Post, "/v1/chat/completions", 8)?
-        b.add(.Post, "/v1/messages", 9)?
-        b.add(.Post, "/v1/responses", 10)?
-        b.add(.Get, "/v1/vram", 11)?
-        b.add(.Get, "/api/totals", 12)?
-        b.add(.Get, "/api/pricing", 13)?
-        b.add(.Post, "/v1/load", 14)?
-        b.add(.Post, "/v1/unload", 14)?
-        b.add(.Post, "/v1/reload", 14)?
-        b.add(.Post, "/v1/lend", 14)?
-        b.add(.Post, "/tokenize", 14)?
-        b.add(.Post, "/detokenize", 14)?
+        b.add(.Get, "/api/health", 2)?
+        b.add(.Get, "/healthz", 3)?
+        b.add(.Get, "/v1/models", 4)?
+        b.add(.Get, "/v1/status", 5)?
+        b.add(.Get, "/slots", 6)?
+        b.add(.Get, "/metrics", 7)?
+        b.add(.Get, "/", 8)?
+        b.add(.Post, "/v1/completions", 9)?
+        b.add(.Post, "/v1/chat/completions", 10)?
+        b.add(.Post, "/v1/messages", 11)?
+        b.add(.Post, "/v1/responses", 12)?
+        b.add(.Get, "/v1/vram", 13)?
+        b.add(.Get, "/api/totals", 14)?
+        b.add(.Get, "/api/pricing", 15)?
+        b.add(.Post, "/v1/load", 16)?
+        b.add(.Post, "/v1/unload", 17)?
+        b.add(.Post, "/v1/reload", 18)?
+        b.add(.Post, "/v1/lend", 19)?
+        b.add(.Post, "/tokenize", 20)?
+        b.add(.Post, "/detokenize", 21)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -120,22 +120,22 @@ priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App
         })
         if gate != 200 { return bad(gate, "request rejected by server policy") }
         match req.route_id() {
-            1 => json(200, "{\"status\":\"ok\"}"),
-            2 => json(200, "{\"object\":\"list\",\"data\":[{\"id\":\"basalt\",\"object\":\"model\",\"owned_by\":\"basalt\"}]}"),
-            3 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"status\":\"ready\",\"slots\":${st.engine.slots.capacity}}") }),
-            4 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"capacity\":${st.engine.slots.capacity},\"requests\":${st.engine.slots.requests.len()}}") }),
-            5 => std.sync.Shared.with_mutex(state, { st => http.Response.text(200, "basalt_requests_total ${st.completed}\nbasalt_generated_tokens_total ${st.generated_tokens}\n") }),
-            6 => http.Response.text(200, "Basalt inference server. GET /v1/status for availability.\n"),
-            7 | 8 | 9 | 10 => {
+            1 | 2 | 3 => json(200, "{\"status\":\"ok\"}"),
+            4 => json(200, "{\"object\":\"list\",\"data\":[{\"id\":\"basalt\",\"object\":\"model\",\"owned_by\":\"basalt\"}]}"),
+            5 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"status\":\"ready\",\"slots\":${st.engine.slots.capacity}}") }),
+            6 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"capacity\":${st.engine.slots.capacity},\"requests\":${st.engine.slots.requests.len()}}") }),
+            7 => std.sync.Shared.with_mutex(state, { st => http.Response.text(200, "basalt_requests_total ${st.completed}\nbasalt_generated_tokens_total ${st.generated_tokens}\n") }),
+            8 => http.Response.text(200, "Basalt inference server. GET /v1/status for availability.\n"),
+            9 | 10 | 11 | 12 => {
                 if req.body_bytes().len() == 0 { return bad(400, "empty request") }
                 let text = std.bytes.to_str(req.body_bytes()) ?? return bad(400, "body must be UTF-8")
                 let body = std.json.Value.parse(text) ?? return bad(400, "body must be JSON")
                 std.sync.Shared.with_mutex(state, { mut st => generate(mut st, body, req.route_id()) })
             },
-            11 => bad(501, "VRAM telemetry unavailable for CPU backend"),
-            12 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"requests\":${st.completed},\"prompt_tokens\":${st.prompt_tokens},\"completion_tokens\":${st.generated_tokens}}") }),
-            13 => json(200, "{\"input\":0,\"output\":0}"),
-            14 => bad(501, "runtime model management and tokenization require the loader service"),
+            13 => bad(501, "VRAM telemetry unavailable for CPU backend"),
+            14 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"requests\":${st.completed},\"prompt_tokens\":${st.prompt_tokens},\"completion_tokens\":${st.generated_tokens}}") }),
+            15 => json(200, "{\"input\":0,\"output\":0}"),
+            16 | 17 | 18 | 19 | 20 | 21 => bad(501, "runtime model management and tokenization require the loader service"),
             _ => bad(404, "route not found"),
         }
     }
