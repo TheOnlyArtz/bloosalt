@@ -1,0 +1,74 @@
+namespace basalt.models.inkling2
+
+priv fn encode(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        let bits = value.to_bits()
+        for shift in 0..4 { out.push(((bits >> (shift * 8)) & 255).to_u8()) }
+    }
+    out
+}
+priv fn decode(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "inkling2", message: "unaligned KV float bytes" } }
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let at = i * 4
+        out.push(std.f32.from_bits(bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)))
+    }
+    out
+}
+
+pub fn save_cells(mut s: Session, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    if positions != s.position || positions < 0 { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "snapshot requires exact prefix" } }
+    let out: Vec<basalt.core.ConversationKv> = []
+    for i in 0..s.visit_keys.len() {
+        if s.visit_keys[i].len() != positions.to_u64() * 1024 || s.visit_values[i].len() != positions.to_u64() * 1024 {
+            fail basalt.core.EngineError.Malformed { area: "inkling2", message: "incomplete visit cache" }
+        }
+        out.push(basalt.core.ConversationKv { layer: i.to_i32(), page_size: 1024, cells: positions,
+            key: encode(s.visit_keys[i].view_of()), value: encode(s.visit_values[i].view_of()) })
+    }
+    out
+}
+
+pub fn restore_cells(mut s: Session, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    if positions < 0 || kv.len() != s.visit_keys.len() || positions.to_u64() > 18446744073709551615u64 / 4096 {
+        fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "invalid visit snapshot" }
+    }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for i in 0..kv.len() {
+        let entry = kv[i]
+        if entry.layer != i.to_i32() || entry.cells != positions || entry.page_size != 1024 || entry.key.len() != positions.to_u64() * 4096 || entry.value.len() != entry.key.len() {
+            fail basalt.core.EngineError.Malformed { area: "inkling2", message: "snapshot visit mismatch" }
+        }
+        keys.push(decode(entry.key.view_of())?)
+        values.push(decode(entry.value.view_of())?)
+    }
+    s.visit_keys = move keys
+    s.visit_values = move values
+    s.position = positions
+}
+
+pub fn running_state(mut s: Session, pos: i64, save: bool) -> basalt.model.RunningState fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "running state position mismatch" } }
+    let head: Vec<u8> = []
+    for id in s.history {
+        let bits = id.to_u32()
+        for shift in 0..4 { head.push(((bits >> (shift * 8)) & 255).to_u8()) }
+    }
+    let _ = save
+    basalt.model.RunningState { head: move head, regions: [], stream: basalt.kernels.StreamId { value: 0 } }
+}
+
+pub fn running_restored(mut s: Session, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    if pos != s.position || head.len() != pos.to_u64() * 4 {
+        fail basalt.core.EngineError.Malformed { area: "inkling2", message: "running state does not match restored KV" }
+    }
+    let history: Vec<i32> = []
+    for i in 0..head.len() / 4 {
+        let at = 4 * i
+        history.push((head[at].to_u32() | (head[at + 1].to_u32() << 8) | (head[at + 2].to_u32() << 16) | (head[at + 3].to_u32() << 24)).to_i32())
+    }
+    s.history = move history
+}

@@ -1,0 +1,164 @@
+namespace basalt.models.qwen35
+
+priv fn ok(logits: Vec<f32>, next: Option<i32>) -> basalt.core.Result {
+    basalt.core.Result { status: .Ok, message: "", next_token: next, row_tokens: [], logits: move logits, tree_accepted: .None }
+}
+priv fn check_window(s: Session, pos: i64, count: u64, context: i64) fails { basalt.core.EngineError } {
+    if pos != s.position || count == 0 || pos < 0 || pos > context || count > (context - pos).to_u64() {
+        fail basalt.core.EngineError.InvalidConfig { field: "window", message: "noncontiguous or out of context" }
+    }
+}
+
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos == 0 {
+        s.position = 0
+        s.history = []
+        for i in 0..s.keys.len() {
+            s.keys[i] = []
+            s.values[i] = []
+            for j in 0..s.recurrent[i].len() { s.recurrent[i][j] = 0.0 }
+            for j in 0..s.convolution[i].len() { s.convolution[i][j] = 0.0 }
+        }
+    }
+    check_window(s, req.pos, req.tokens.len(), m.geometry.context)?
+    if req.history_len < 0 || req.history_len.to_u64() > req.history.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "history_len", message: "outside supplied history" }
+    }
+    for token in req.tokens { if token < 0 || token.to_u64() >= m.vocab { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside vocabulary" } } }
+    let logits: Vec<f32> = []
+    let rows: Vec<i32> = []
+    for token in req.tokens {
+        logits = forward(mut m, mut s, token)?
+        if req.want_row_tokens { rows.push(basalt.kernels.greedy(logits.view_of())?.to_i32()) }
+    }
+    s.last_logits = logits.clone()
+    let next: Option<i32> = if req.want_next_token {
+        let chosen = if req.sampling is .Some(params) {
+            if params.temperature <= 0.0 { basalt.kernels.greedy(logits)? } else {
+                let seen: Vec<u64> = []
+                for i in 0..req.history_len.to_u64() { if req.history[i] >= 0 { seen.push(req.history[i].to_u64()) } }
+                let adjusted = basalt.kernels.penalize(logits, seen, params.repeat_penalty, params.presence_penalty, params.frequency_penalty)?
+                let probabilities = basalt.kernels.distribution(adjusted, params.temperature, if params.top_k < 0 { 0 } else { params.top_k.to_u64() }, params.top_p, params.min_p)?
+                let rng = basalt.kernels.SamplerRng { state: params.seed.wrapping_add(s.position.to_u64()) }
+                basalt.kernels.draw(mut rng, probabilities)?
+            }
+        } else { basalt.kernels.greedy(logits)? }
+        .Some(chosen.to_i32())
+    } else { .None }
+    let result = ok(if req.want_logits { logits } else { [] }, next)
+    result.row_tokens = move rows
+    result
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos == 0 {
+        s.position = 0
+        s.history = []
+        for i in 0..s.keys.len() {
+            s.keys[i] = []
+            s.values[i] = []
+            for j in 0..s.recurrent[i].len() { s.recurrent[i][j] = 0.0 }
+            for j in 0..s.convolution[i].len() { s.convolution[i][j] = 0.0 }
+        }
+    }
+    check_window(s, req.pos, req.tokens.len(), m.geometry.context)?
+    if req.total_tokens < 0 || req.total_tokens.to_u64() < req.tokens.len() || req.chunk_rows < 0 || req.rows_after < 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "invalid row counts" }
+    }
+    let logits: Vec<f32> = []
+    for token in req.tokens { logits = forward(mut m, mut s, token)? }
+    s.last_logits = logits.clone()
+    ok(logits, .None)
+}
+
+pub fn draft_begin(mut m: Model, mut s: Session, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "Qwen MTP requires an attached MTP model" }
+}
+pub fn draft_end(mut m: Model, mut s: Session, max_n: i32) -> basalt.model.Drafts fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "Qwen MTP requires an attached MTP model" }
+}
+
+priv fn encode_f32(values: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for value in values {
+        let bits = value.to_bits()
+        for shift in 0..4 { bytes.push(((bits >> (8 * shift)) & 255).to_u8()) }
+    }
+    bytes
+}
+priv fn decode_f32(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "qwen35 cache", message: "unaligned f32 state" } }
+    let values: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let bits = bytes[4 * i].to_u32() | (bytes[4 * i + 1].to_u32() << 8) | (bytes[4 * i + 2].to_u32() << 16) | (bytes[4 * i + 3].to_u32() << 24)
+        values.push(std.f32.from_bits(bits))
+    }
+    values
+}
+
+/// Each layer carries both its attention cache and its recurrent/conv state.
+pub fn save_cells(mut s: Session, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    if positions != s.position { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "snapshot must cover complete prefix" } }
+    let out: Vec<basalt.core.ConversationKv> = []
+    for i in 0..s.keys.len() {
+        let key = encode_f32(s.keys[i])
+        let value = encode_f32(s.values[i])
+        out.push(basalt.core.ConversationKv { layer: i.to_i32(), page_size: 1, cells: positions, key: move key, value: move value })
+    }
+    out
+}
+pub fn restore_cells(mut s: Session, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    if positions < 0 || kv.len() != s.keys.len() { fail basalt.core.EngineError.Malformed { area: "qwen35 cache", message: "layer count or positions" } }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for i in 0..kv.len() {
+        if kv[i].layer != i.to_i32() || kv[i].cells != positions { fail basalt.core.EngineError.Malformed { area: "qwen35 cache", message: "misordered or partial layer" } }
+        keys.push(decode_f32(kv[i].key)?)
+        values.push(decode_f32(kv[i].value)?)
+    }
+    s.keys = move keys
+    s.values = move values
+    s.position = positions
+}
+pub fn running_state(mut s: Session, pos: i64, save: bool) -> basalt.model.RunningState fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "running_state", message: "position differs from session" } }
+    let head: Vec<u8> = []
+    if save {
+        for i in 0..s.recurrent.len() {
+            for byte in encode_f32(s.recurrent[i]) { head.push(byte) }
+            for byte in encode_f32(s.convolution[i]) { head.push(byte) }
+        }
+    }
+    basalt.model.RunningState { head: move head, regions: [], stream: basalt.kernels.StreamId { value: 0 } }
+}
+pub fn running_restored(mut s: Session, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "running_state", message: "position differs from cache" } }
+    let expected: u64 = 0
+    for i in 0..s.recurrent.len() { expected += (s.recurrent[i].len() + s.convolution[i].len()) * 4 }
+    if head.len() != expected { fail basalt.core.EngineError.Malformed { area: "qwen35 state", message: "state byte count" } }
+    let offset: u64 = 0
+    for i in 0..s.recurrent.len() {
+        let n = s.recurrent[i].len() * 4
+        let c = s.convolution[i].len() * 4
+        s.recurrent[i] = decode_f32(head[offset..offset + n])?
+        s.convolution[i] = decode_f32(head[offset + n..offset + n + c])?
+        offset += n + c
+    }
+}
+pub fn max_window(m: Model) -> i64 { m.geometry.context }
+pub fn max_verify_window(m: Model) -> i64 { m.geometry.context }
+pub fn window_limit(m: Model) -> i64 { m.geometry.context }
+pub fn own_window(m: Model) -> i64 { m.geometry.context }
+pub fn kv_bytes(s: Session) -> u64 {
+    let values: u64 = 0
+    for row in s.keys { values += row.len() }
+    for row in s.values { values += row.len() }
+    for row in s.recurrent { values += row.len() }
+    for row in s.convolution { values += row.len() }
+    values * 4
+}
+pub fn set_history(mut s: Session, history: Vec<i32>) { s.history = history.clone() }
+
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 }
+}

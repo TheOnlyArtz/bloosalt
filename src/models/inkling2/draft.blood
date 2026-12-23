@@ -1,0 +1,37 @@
+namespace basalt.models.inkling2
+
+/// Drafting runs a private copy of the visit caches, so verification never sees speculative cells.
+pub fn draft_begin(mut m: Model, mut s: Session, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if pos != s.position || n < 0 || n.to_i64() > m.context - pos || anchor < 0 || anchor.to_u64() >= m.vocab {
+        fail basalt.core.EngineError.InvalidConfig { field: "draft", message: "anchor or requested length outside context" }
+    }
+    let shadow = s.clone()
+    let id = anchor
+    let ids: Vec<i32> = []
+    let confidence: Vec<f32> = []
+    for _ in 0..n {
+        let logits = forward_draft_token(m, mut shadow, id)?
+        id = basalt.kernels.greedy(logits.view_of())?.to_i32()
+        let probabilities = basalt.kernels.softmax(logits.view_of())?
+        ids.push(id)
+        confidence.push(probabilities[id.to_u64()])
+    }
+    s.draft_ids = ids.clone()
+    s.draft_confidence = move confidence
+    basalt.core.Result { status: .Ok, message: "", next_token: .None, row_tokens: move ids, logits: [], tree_accepted: .None }
+}
+
+pub fn draft_end(mut m: Model, mut s: Session, max_n: i32) -> basalt.model.Drafts fails { basalt.core.EngineError } {
+    if max_n < 0 { fail basalt.core.EngineError.InvalidConfig { field: "max_n", message: "negative draft bound" } }
+    let ids: Vec<i32> = []
+    let confidence: Vec<f32> = []
+    let limit = if max_n.to_u64() < s.draft_ids.len() { max_n.to_u64() } else { s.draft_ids.len() }
+    for i in 0..limit {
+        ids.push(s.draft_ids[i])
+        confidence.push(s.draft_confidence[i])
+    }
+    let _ = m
+    s.draft_ids = []
+    s.draft_confidence = []
+    basalt.model.Drafts { ids: move ids, confidence: move confidence }
+}

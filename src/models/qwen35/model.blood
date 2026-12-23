@@ -12,7 +12,9 @@ pub struct Session {
     pub history: Vec<i32>,
     pub recurrent: Vec<Vec<f32>>,
     pub keys: Vec<Vec<f32>>,
-    pub values: Vec<Vec<f32>>
+    pub values: Vec<Vec<f32>>,
+    pub convolution: Vec<Vec<f32>>,
+    pub last_logits: Vec<f32>
 }
 
 /// GGUF arrays are little-endian; reject mismatched element widths before indexing.
@@ -88,5 +90,22 @@ pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Sessio
     if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
     }
-    Session { slot, position: 0, history: [], recurrent: [], keys: [], values: [] }
+    let recurrent: Vec<Vec<f32>> = []
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    let convolution: Vec<Vec<f32>> = []
+    for l in 0..m.geometry.layers {
+        let cells: Vec<f32> = []
+        let conv: Vec<f32> = []
+        if m.geometry.kinds[l.to_u64()] == .Gdn {
+            for _ in 0..(m.geometry.gdn_v_heads * m.geometry.gdn_state * m.geometry.gdn_state) { cells.push(0.0) }
+            let channels = (2 * m.geometry.gdn_k_heads + m.geometry.gdn_v_heads) * m.geometry.gdn_state
+            for _ in 0..(channels * m.geometry.convolution) { conv.push(0.0) }
+        }
+        recurrent.push(move cells)
+        convolution.push(move conv)
+        keys.push([])
+        values.push([])
+    }
+    Session { slot, position: 0, history: [], recurrent: move recurrent, keys: move keys, values: move values, convolution: move convolution, last_logits: [] }
 }

@@ -1,0 +1,50 @@
+namespace basalt.models.ernie55
+
+test "ERNIE pre-mix selects all four old residual streams" {
+    let streams: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let coeff: Vec<f32> = [0.25 for i in 0..24]
+    let input = mhc_input(streams.view_of(), coeff.view_of(), 2)?
+    assert input == [4.0f32, 5.0f32]
+}
+
+test "ERNIE post-mix reads old streams before writing any stream" {
+    let streams: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let branch: Vec<f32> = [2.0]
+    let coeff: Vec<f32> = [0.0 for i in 0..24]
+    for r in 0..4 { coeff[4 + r] = 0.5 }
+    coeff[8 + 0 * 4 + 1] = 1.0
+    coeff[8 + 1 * 4 + 2] = 1.0
+    coeff[8 + 2 * 4 + 3] = 1.0
+    coeff[8 + 3 * 4 + 0] = 1.0
+    let updated = mhc_update(streams.view_of(), branch.view_of(), coeff.view_of(), 1)?
+    assert updated == [5.0f32, 2.0f32, 3.0f32, 4.0f32]
+}
+
+test "dense layer reads packed GGML matrices and computes SiTU gated product" {
+    let data: Vec<u8> = []
+    for value in [1.0f32, 2.0f32, 3.0f32] {
+        let bits = value.to_bits()
+        for shift in 0..4 { data.push(((bits >> (8 * shift)) & 255).to_u8()) }
+    }
+    let file = basalt.artifact.ModelFile {
+        shards: [data], sections: [], metadata: [], tensors: [
+            basalt.artifact.Tensor { name: "blk.0.ffn_gate.weight", dtype: .F32, dims: [1u64, 1u64], shard: 0, offset: 0, bytes: 4 },
+            basalt.artifact.Tensor { name: "blk.0.ffn_up.weight", dtype: .F32, dims: [1u64, 1u64], shard: 0, offset: 4, bytes: 4 },
+            basalt.artifact.Tensor { name: "blk.0.ffn_down.weight", dtype: .F32, dims: [1u64, 1u64], shard: 0, offset: 8, bytes: 4 }
+        ]
+    }
+    let x: Vec<f32> = [1.0]
+    let out = dense_ffn(file, 0, x.view_of(), 1, 1, 4.0, 25.0)?
+    assert std.f32.abs(out[0] - 6.0 * sigmoid(1.0)) < 0.00001
+}
+
+test "dense FFN refuses missing pack weights before changing a session" {
+    let file = basalt.artifact.ModelFile { shards: [], sections: [], metadata: [], tensors: [] }
+    let input: Vec<f32> = [1.0]
+    assert dense_ffn(file, 0, input.view_of(), 1, 1, 4.0, 25.0) is .Err(_)
+}
+
+test "ERNIE dense SiTU clamps both gate and up independently" {
+    assert situ_glu(8.0, 30.0) == 4.0 * sigmoid(4.0) * 25.0
+    assert situ_glu(-8.0, 30.0) == -4.0 * sigmoid(-4.0) * 25.0
+}

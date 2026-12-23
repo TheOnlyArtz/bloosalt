@@ -1,0 +1,111 @@
+namespace basalt.models.inkling2
+
+/// GGML first dimension is the contiguous input axis.
+pub fn read_weight(file: basalt.artifact.ModelFile, name: str, elements: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(file, name)?
+    let size: u64 = 1
+    for d in t.dims {
+        if d == 0 || size > 18446744073709551615u64 / d { fail basalt.core.EngineError.Overflow { operation: "Inkling tensor dimensions" } }
+        size *= d
+    }
+    if size != elements { fail basalt.core.EngineError.Malformed { area: "inkling2", message: "wrong tensor size: $name" } }
+    basalt.core.materialize(basalt.core.WeightStore.from_file(file.clone()), basalt.core.TensorSpec {
+        name: name.to_owned(), shape: basalt.core.TensorShape { dims: t.dims.clone() }, dtype: t.dtype, offset: t.offset
+    })?
+}
+
+priv fn linear(file: basalt.artifact.ModelFile, name: str, x: [f32], rows: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() != 0 && rows > 18446744073709551615u64 / x.len() { fail basalt.core.EngineError.Overflow { operation: "Inkling matrix dimensions" } }
+    let w = read_weight(file, name, x.len() * rows)?
+    basalt.kernels.gemv(w.view_of(), x, rows)?
+}
+
+/// The packed expert bank is exposed as one tensor per routed expert in the CPU reference format.
+/// Gate, up and down axes are [width,ff], [width,ff], [ff,width].
+pub fn expert(file: basalt.artifact.ModelFile, prefix: str, id: u64, x: [f32], ff: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let gate = linear(file, "$prefix.ffn_gate.$id.weight", x, ff)?
+    let up = linear(file, "$prefix.ffn_up.$id.weight", x, ff)?
+    let h = basalt.dense.swiglu(gate.view_of(), up.view_of())
+    linear(file, "$prefix.ffn_down.$id.weight", h.view_of(), x.len())?
+}
+
+/// One recurrent visit. Each visit, not each physical layer, owns its own attention cells.
+/// Work is committed to the session only after the caller validates the whole window.
+pub fn visit_forward(m: Model, mut s: Session, visit: Visit, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let width = m.width.to_u64()
+    if x.len() != width || visit.slot < 0 || visit.slot.to_u64() >= s.visit_keys.len() {
+        fail basalt.core.EngineError.Malformed { area: "inkling2", message: "visit state geometry" }
+    }
+    let prefix = "blk.${visit.layer}"
+    let full = full_attention(visit.layer)
+    let q_norm = read_weight(m.file, if full { "$prefix.attn_q_inp_norm.weight" } else { "$prefix.attn_norm.weight" }, width)?
+    let q_input = basalt.kernels.rms_norm(x, q_norm.view_of(), 0.000001)?
+    let k_input = if full {
+        let norm = read_weight(m.file, "$prefix.attn_k_inp_norm.weight", width)?
+        basalt.kernels.rms_norm(x, norm.view_of(), 0.000001)?
+    } else { q_input.clone() }
+    let v_input = if full {
+        let norm = read_weight(m.file, "$prefix.attn_v_inp_norm.weight", width)?
+        basalt.kernels.rms_norm(x, norm.view_of(), 0.000001)?
+    } else { q_input.clone() }
+    let q = linear(m.file, "$prefix.attn_q.weight", q_input.view_of(), 3072)?
+    let k = linear(m.file, "$prefix.attn_k.weight", k_input.view_of(), 1024)?
+    let v = linear(m.file, "$prefix.attn_v.weight", v_input.view_of(), 1024)?
+    let input = q_input
+    let slot = visit.slot.to_u64()
+    for a in k { s.visit_keys[slot].push(a) }
+    for a in v { s.visit_values[slot].push(a) }
+    let cells = s.visit_keys[slot].len() / 1024
+    let scores: Vec<f32> = []
+    let first = if full_attention(visit.layer) || cells <= 1024 { 0 } else { cells - 1024 }
+    for h in 0..24 {
+        let kv = h / 3
+        for t in first..cells {
+            let dot: f32 = 0.0
+            for j in 0..128 { dot += q[h * 128 + j] * s.visit_keys[slot][t * 1024 + kv * 128 + j] }
+            scores.push(dot / std.f32.sqrt(128.0))
+        }
+    }
+    let joined: Vec<f32> = []
+    for h in 0..24 {
+        let n = cells - first
+        let row: Vec<f32> = []
+        for t in 0..n { row.push(scores[h * n + t]) }
+        let probs = basalt.kernels.softmax(row.view_of())?
+        for j in 0..128 {
+            let value: f32 = 0.0
+            for t in 0..n { value += probs[t] * s.visit_values[slot][(first + t) * 1024 + (h / 3) * 128 + j] }
+            joined.push(value)
+        }
+    }
+    let gate = linear(m.file, "$prefix.attn_gate.weight", input.view_of(), 3072)?
+    for i in 0..joined.len() { joined[i] *= basalt.kernels.silu(gate[i]) }
+    let attn = linear(m.file, "$prefix.attn_output.weight", joined.view_of(), width)?
+    let residual: Vec<f32> = []
+    for i in 0..width { residual.push(x[i] + attn[i]) }
+    let ffn_norm = read_weight(m.file, "$prefix.ffn_norm.weight", width)?
+    let h = basalt.kernels.rms_norm(residual.view_of(), ffn_norm.view_of(), 0.000001)?
+    let router = linear(m.file, "$prefix.ffn_gate_inp.weight", h.view_of(), m.experts)?
+    let router_bias = read_weight(m.file, "$prefix.exp_probs_b.bias", m.experts)?
+    for i in 0..m.experts { router[i] += router_bias[i] }
+    let probs = basalt.kernels.softmax(router.view_of())?
+    let (ids, weights) = basalt.kernels.topk(probs.view_of(), m.used, true)?
+    for route in 0..ids.len() {
+        s.expert_lookups += 1
+        let y = expert(m.file, prefix, ids[route], h.view_of(), m.ff)?
+        for i in 0..width { residual[i] += weights[route] * y[i] }
+    }
+    residual
+}
+
+pub fn output_logits(m: Model, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let h = basalt.kernels.rms_norm(x, m.final_norm.view_of(), 0.000001)?
+    basalt.kernels.gemv(m.head.view_of(), h.view_of(), m.vocab)?
+}
+
+pub fn embedding(m: Model, id: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if id < 0 || id.to_u64() >= m.vocab { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside Inkling vocabulary" } }
+    let out: Vec<f32> = []
+    for j in 0..m.width.to_u64() { out.push(m.embedding[id.to_u64() * m.width.to_u64() + j]) }
+    out
+}

@@ -1,0 +1,154 @@
+namespace basalt.models.gemma4
+
+priv fn bool_meta(file: basalt.artifact.ModelFile, suffix: str) -> bool {
+    let key = "gemma4.$suffix"
+    for entry in file.metadata {
+        if entry.key == key {
+            if entry.value is .Other { tag, bytes } { return tag == 7 && bytes.len() == 1 && bytes[0] != 0 }
+        }
+    }
+    false
+}
+priv fn layer_pattern(file: basalt.artifact.ModelFile, layers: i64) -> Vec<bool> fails { basalt.core.EngineError } {
+    let raw = basalt.artifact.metadata_json(file, "gemma4.attention.sliding_window_pattern") ?? fail basalt.core.EngineError.Malformed { area: "gemma4", message: "missing sliding attention pattern" }
+    let json = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid attention pattern" } }
+    let .List { items } = json else { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "attention pattern is not an array" } }
+    if items.len() != layers.to_u64() { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "attention pattern length mismatch" } }
+    let result: Vec<bool> = []
+    for item in items {
+        let .Bool { value } = item else { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "attention pattern must contain booleans" } }
+        result.push(value)
+    }
+    result
+}
+
+priv fn weight(file: basalt.artifact.ModelFile, name: str) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(file, name)?
+    let spec = basalt.core.TensorSpec { name: name.to_owned(), shape: basalt.core.TensorShape { dims: t.dims.clone() }, dtype: t.dtype, offset: t.offset }
+    let w = basalt.core.materialize(basalt.core.WeightStore { file: file.clone() }, spec)?
+    if t.dtype == .F8_E4M3 || t.dtype == .NVFP4_PLANES {
+        let scale = basalt.artifact.tensor(file, "$name.scale")?
+        let sw = basalt.core.materialize(basalt.core.WeightStore { file: file.clone() }, basalt.core.TensorSpec { name: "$name.scale", shape: basalt.core.TensorShape { dims: scale.dims.clone() }, dtype: scale.dtype, offset: scale.offset })?
+        if sw.len() != 1 && sw.len() != t.dims[1] { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid projection scale" } }
+        for i in 0..w.len() { w[i] *= sw[if sw.len() == 1 { 0 } else { i.to_u64() / t.dims[0] }] }
+    }
+    w
+}
+priv fn linear(file: basalt.artifact.ModelFile, name: str, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(file, name)?
+    if t.dims.len() != 2 || t.dims[0] != x.len() { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "projection shape mismatch: $name" } }
+    basalt.kernels.gemv(weight(file, name)?, x, t.dims[1])?
+}
+priv fn norm(file: basalt.artifact.ModelFile, name: str, x: [f32], eps: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    basalt.kernels.rms_norm(x, weight(file, name)?, eps)?
+}
+priv fn add(mut x: Vec<f32>, delta: [f32]) -> Vec<f32> {
+    for i in 0..x.len() { x[i] += delta[i] }
+    x
+}
+/// A text token passes through the actual GGUF projection and normalization weights.
+/// Cache first is the absolute position of the first retained key in a sliding layer.
+pub fn forward_token(m: Model, mut s: Session, token: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = m.geometry
+    if token < 0 || token.to_i64() >= g.vocab || s.position >= g.context {
+        fail basalt.core.EngineError.InvalidConfig { field: "token/position", message: "outside model geometry" }
+    }
+    let emb = weight(m.file, "token_embd.weight")?
+    let e = g.width.to_u64()
+    let x: Vec<f32> = []
+    for i in 0..e { x.push(emb[token.to_u64() * e + i] * g.embed_scale) }
+    for layer in 0..g.layers.to_u64() {
+        let b = "blk.$layer."
+        let local = g.pattern[layer]
+        let h = g.heads.to_u64()
+        let nh = (if local { g.kv_window } else { g.kv_full }).to_u64()
+        let d = (if local { g.head_window } else { g.head_full }).to_u64()
+        let base = if local { g.rope_swa } else { g.rope_full }
+        let inp = norm(m.file, "${b}attn_norm.weight", x, g.epsilon)?
+        let q = linear(m.file, "${b}attn_q.weight", inp)?
+        let k = linear(m.file, "${b}attn_k.weight", inp)?
+        let v = if !local && g.k_eq_v { k.clone() } else { linear(m.file, "${b}attn_v.weight", inp)? }
+        let qw = weight(m.file, "${b}attn_q_norm.weight")?
+        let kw = weight(m.file, "${b}attn_k_norm.weight")?
+        let rotated_q: Vec<f32> = []
+        let rotated_k: Vec<f32> = []
+        for head in 0..h {
+            let qh = head_norm(q[head * d..(head + 1) * d], qw, g.epsilon)
+            let pairs = if local { d / 2 } else { (d.to_f32() * g.partial_rotary / 2.0).to_u64() }
+            let r = rotate(qh, s.position, base, pairs)
+            for f in r { rotated_q.push(f) }
+        }
+        for head in 0..nh {
+            let kh = head_norm(k[head * d..(head + 1) * d], kw, g.epsilon)
+            if !local && g.k_eq_v {
+                for i in 0..d { v[head * d + i] = kh[i] }
+            }
+            let r = rotate(kh, s.position, base, if local { d / 2 } else { (d.to_f32() * g.partial_rotary / 2.0).to_u64() })
+            for f in r { rotated_k.push(f) }
+        }
+        for f in rotated_k { s.cache[layer].keys.push(f) }
+        for f in v { s.cache[layer].values.push(f) }
+        if local && s.cache[layer].keys.len() / (nh * d) > g.window.to_u64() {
+            for _ in 0..nh * d { s.cache[layer].keys.remove(0); s.cache[layer].values.remove(0) }
+            s.cache[layer].first += 1
+        }
+        let times = s.cache[layer].keys.len() / (nh * d)
+        let joined: Vec<f32> = []
+        for head in 0..h {
+            let kh: Vec<f32> = []
+            let vh: Vec<f32> = []
+            for t in 0..times {
+                let offset = (t * nh + head % nh) * d
+                for i in 0..d { kh.push(s.cache[layer].keys[offset + i]); vh.push(s.cache[layer].values[offset + i]) }
+            }
+            let out = attention(rotated_q[head * d..(head + 1) * d], kh, vh, d)
+            for value in out { joined.push(value) }
+        }
+        let projected = linear(m.file, "${b}attn_output.weight", joined)?
+        x = add(x, norm(m.file, "${b}post_attention_norm.weight", projected, g.epsilon)?)
+        let act = norm(m.file, "${b}ffn_norm.weight", x, g.epsilon)?
+        let gate = linear(m.file, "${b}ffn_gate.weight", act)?
+        let up = linear(m.file, "${b}ffn_up.weight", act)?
+        for j in 0..gate.len() { gate[j] = gelu(gate[j]) * up[j] }
+        let mlp = linear(m.file, "${b}ffn_down.weight", gate)?
+        let post = norm(m.file, "${b}post_ffw_norm.weight", mlp, g.epsilon)?
+        let scalar = weight(m.file, "${b}layer_scalar")?
+        if scalar.len() != 1 { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "layer scalar is not scalar" } }
+        for j in 0..x.len() { x[j] += post[j] * scalar[0] }
+    }
+    let output = norm(m.file, "output_norm.weight", x, g.epsilon)?
+    let logits = linear(m.file, "output.weight", output)?
+    for i in 0..logits.len() { logits[i] = softcap(logits[i], g.softcap) }
+    s.position += 1
+    s.last_logits = logits.clone()
+    logits
+}
+
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.pos != s.position || req.tokens.len() == 0 || req.pos + req.tokens.len().to_i64() > m.geometry.context {
+        fail basalt.core.EngineError.InvalidConfig { field: "decode", message: "noncontiguous or oversized decode" }
+    }
+    if req.pos == 0 {
+        s.position = 0
+        for i in 0..s.cache.len() { s.cache[i].keys = []; s.cache[i].values = []; s.cache[i].first = 0 }
+    }
+    let row_tokens: Vec<i32> = []
+    let logits: Vec<f32> = []
+    for token in req.tokens {
+        logits = forward_token(m, mut s, token)?
+        if req.want_row_tokens { row_tokens.push(basalt.kernels.greedy(logits)?.to_i32()) }
+    }
+    let next_token = if req.want_next_token { .Some(basalt.kernels.greedy(logits)?.to_i32()) } else { .None }
+    basalt.core.Result { status: .Ok, message: "", next_token, row_tokens, logits: if req.want_logits { logits } else { [] }, tree_accepted: .None }
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.total_tokens < 0 || req.total_tokens.to_u64() > req.tokens.len() || req.pos != s.position {
+        fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "invalid chunk boundaries" }
+    }
+    let count = req.total_tokens.to_u64()
+    if req.pos + count.to_i64() > m.geometry.context { fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "context exceeded" } }
+    if req.pos == 0 { for i in 0..s.cache.len() { s.cache[i].keys = []; s.cache[i].values = []; s.cache[i].first = 0 } }
+    for i in 0..count { forward_token(m, mut s, req.tokens[i])? }
+    basalt.core.Result { status: .Ok, message: "", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+}

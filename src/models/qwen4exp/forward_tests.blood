@@ -1,0 +1,20 @@
+namespace basalt.models.qwen4exp
+
+test "delta recurrence subtracts the decayed prediction before the key update" {
+    let state: Vec<f32> = [2.0]
+    let key: Vec<f32> = [1.0]
+    let value: Vec<f32> = [4.0]
+    let log_decay: Vec<f32> = [0.0]
+    let beta: Vec<f32> = [0.5]
+    let next = basalt.models.qwen4exp.delta_step(mut state, key.view_of(), value.view_of(),
+        log_decay.view_of(), beta.view_of(), 1, 1, 1)?
+    assert next[0] == 3.0
+}
+
+test "sparse selection keeps the earliest block on equal pooled scores" {
+    let scores: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let ids = basalt.models.qwen4exp.sparse_cells(scores.view_of(), 4)?
+    assert ids.len() == 4
+    assert ids[0] == 0
+    assert ids[3] == 3
+}

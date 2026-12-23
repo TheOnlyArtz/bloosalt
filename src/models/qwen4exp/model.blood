@@ -12,7 +12,9 @@ pub struct Session {
     pub history: Vec<i32>,
     pub recurrent: Vec<Vec<f32>>,
     pub keys: Vec<Vec<f32>>,
-    pub values: Vec<Vec<f32>>
+    pub values: Vec<Vec<f32>>,
+    pub index_keys: Vec<Vec<f32>>,
+    pub conv: Vec<Vec<f32>>
 }
 
 priv fn positive(file: basalt.artifact.ModelFile, key: str) -> u64 fails { basalt.core.EngineError } {
@@ -32,6 +34,10 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
         if index == 256 { moe_geometry() } else { a3b_geometry() }
     } else { fail basalt.core.EngineError.Unsupported { feature: "unknown Flash-Next geometry" } }
     validate(shape)?
+    // This scalar CPU path does not yet implement the four-stream hyper-connection transform.
+    // Reject packs that require it rather than emit logits from a different network.
+    let hc = basalt.artifact.metadata_i64(file, "qwen4exp.hyper_connection.count") ?? 4
+    if hc != 1 { fail basalt.core.EngineError.Unsupported { feature: "qwen4exp hyper-connection stream mixing" } }
     if req.max_context > 0 && req.max_context.to_u64() > shape.context {
         fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds Flash-Next native context" }
     }
@@ -47,5 +53,5 @@ pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Sessio
     if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers == 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
     }
-    Session { slot, position: 0, history: [], recurrent: [], keys: [], values: [] }
+    Session { slot, position: 0, history: [], recurrent: [], keys: [], values: [], index_keys: [], conv: [] }
 }

@@ -1,0 +1,96 @@
+namespace basalt.models.ernie55
+
+/// Materialize a GGML first-axis-contiguous matrix and check its complete geometry.
+priv fn weights(file: basalt.artifact.ModelFile, name: str, input: u64, output: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let tensor = basalt.artifact.tensor(file, name)?
+    if tensor.dims.len() != 2 || tensor.dims[0] != input || tensor.dims[1] != output {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 weights", message: "matrix geometry differs from pack" }
+    }
+    basalt.core.materialize(basalt.core.WeightStore.from_file(file.clone()),
+        basalt.core.TensorSpec { name: name.to_owned(), shape: basalt.core.TensorShape { dims: tensor.dims.clone() }, dtype: tensor.dtype, offset: tensor.offset })?
+}
+
+priv fn vector(file: basalt.artifact.ModelFile, name: str, count: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let tensor = basalt.artifact.tensor(file, name)?
+    if tensor.dims.len() != 1 || tensor.dims[0] != count {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 weights", message: "vector geometry differs from pack" }
+    }
+    basalt.core.materialize(basalt.core.WeightStore.from_file(file.clone()),
+        basalt.core.TensorSpec { name: name.to_owned(), shape: basalt.core.TensorShape { dims: tensor.dims.clone() }, dtype: tensor.dtype, offset: tensor.offset })?
+}
+
+/// A single input row of the ERNIE dense (layer zero) SiTU FFN. This is also
+/// used by the token forward path; weights are read from the actual model file.
+pub fn dense_ffn(file: basalt.artifact.ModelFile, layer: u64, x: [f32], width: u64, hidden: u64,
+    gate_cap: f32, up_cap: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() != width || width == 0 || hidden == 0 || gate_cap <= 0.0 || up_cap <= 0.0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "ernie55 dense FFN", message: "invalid geometry or softcap" }
+    }
+    let prefix = "blk.$layer"
+    let gw = weights(file, "$prefix.ffn_gate.weight", width, hidden)?
+    let uw = weights(file, "$prefix.ffn_up.weight", width, hidden)?
+    let dw = weights(file, "$prefix.ffn_down.weight", hidden, width)?
+    let gate = basalt.kernels.gemv(gw.view_of(), x, hidden)?
+    let up = basalt.kernels.gemv(uw.view_of(), x, hidden)?
+    let activated: Vec<f32> = []
+    for i in 0..hidden {
+        let g = if gate[i] > gate_cap { gate_cap } else if gate[i] < -gate_cap { -gate_cap } else { gate[i] }
+        let u = if up[i] > up_cap { up_cap } else if up[i] < -up_cap { -up_cap } else { up[i] }
+        activated.push(g * sigmoid(g) * u)
+    }
+    basalt.kernels.gemv(dw.view_of(), activated.view_of(), width)?
+}
+
+/// Apply mHC pre-selection and post-injection to four residual streams. The
+/// 4x4 matrix is row-major, as emitted by mhc_coefficients. Never alias the
+/// source and destination: the Sinkhorn mixing uses the OLD four streams.
+pub fn mhc_update(streams: [f32], branch: [f32], coeff: [f32], width: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if width == 0 || width > std.u64.MAX / 4 || streams.len() != 4 * width || branch.len() != width || coeff.len() != 24 {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 mHC", message: "invalid four-stream update" }
+    }
+    let out: Vec<f32> = []
+    for r in 0..4 {
+        for d in 0..width {
+            let value = coeff[4 + r] * branch[d]
+            for c in 0..4 { value += coeff[8 + c * 4 + r] * streams[c * width + d] }
+            out.push(value)
+        }
+    }
+    out
+}
+
+/// Project four streams to the normalized FFN input using the Basalt pre-mix.
+pub fn mhc_input(streams: [f32], coeff: [f32], width: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if width == 0 || width > std.u64.MAX / 4 || streams.len() != 4 * width || coeff.len() != 24 {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 mHC", message: "invalid pre-mix" }
+    }
+    let out: Vec<f32> = []
+    for d in 0..width {
+        let sum: f32 = 0.0
+        for r in 0..4 { sum += coeff[r] * streams[r * width + d] }
+        out.push(sum)
+    }
+    out
+}
+
+/// Evaluate the dense FFN sublayer against the pack's real mHC and norm
+/// tensors. Attention must precede this function in a full transformer layer.
+pub fn dense_sublayer(file: basalt.artifact.ModelFile, layer: u64, streams: [f32], width: u64,
+    hidden: u64, rms_eps: f32, hc_eps: f32, iterations: u64, gate_cap: f32, up_cap: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    if width == 0 || width > std.u64.MAX / 4 || streams.len() != 4 * width {
+        fail basalt.core.EngineError.Malformed { area: "ernie55 dense sublayer", message: "invalid stream geometry" }
+    }
+    let prefix = "blk.$layer"
+    let mixer = weights(file, "$prefix.hc_ffn_fn.weight", 4 * width, 24)?
+    let scale = vector(file, "$prefix.hc_ffn_scale.weight", 3)?
+    let base = vector(file, "$prefix.hc_ffn_base.weight", 24)?
+    let norm = vector(file, "$prefix.ffn_norm.weight", width)?
+    let mixed = basalt.kernels.gemv(mixer.view_of(), streams, 24)?
+    let energy: f32 = 0.0
+    for x in streams { energy += x * x }
+    let coeff = mhc_coefficients(mixed.view_of(), energy, 4 * width, scale.view_of(), base.view_of(), rms_eps, hc_eps, iterations)?
+    let input = mhc_input(streams, coeff.view_of(), width)?
+    let normalized = basalt.kernels.rms_norm(input.view_of(), norm.view_of(), rms_eps)?
+    let branch = dense_ffn(file, layer, normalized.view_of(), width, hidden, gate_cap, up_cap)?
+    mhc_update(streams, branch.view_of(), coeff.view_of(), width)?
+}

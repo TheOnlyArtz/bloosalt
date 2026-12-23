@@ -1,0 +1,128 @@
+namespace basalt.models.deepseek41
+
+priv fn result(move logits: Vec<f32>, next: Option<i32>) -> basalt.core.Result {
+    basalt.core.Result { status: .Ok, message: "", next_token: next, row_tokens: [], logits: move logits, tree_accepted: .None }
+}
+
+priv fn reset(mut s: Session) {
+    s.position = 0
+    s.history = []
+    s.lookups = 0
+    for i in 0..s.compressed_keys.len() {
+        s.compressed_keys[i] = []
+        s.compressed_values[i] = []
+    }
+}
+
+/// No cache change on admission refusal or malformed token windows.
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.pos != s.position || req.tokens.len() == 0 || req.pos > m.context - req.tokens.len().to_i64() {
+        return basalt.core.Result { status: .Refused, message: "context or position unavailable", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+    }
+    if req.history_len < 0 || req.history_len.to_u64() > req.history.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "history_len", message: "outside supplied history" }
+    }
+    let vocab = basalt.artifact.tensor(m.file, "token_embd.weight")?.dims[1]
+    for id in req.tokens { if id < 0 || id.to_u64() >= vocab { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside vocabulary" } } }
+    if req.pos == 0 { reset(mut s) }
+    let logits: Vec<f32> = []
+    for id in req.tokens { logits = forward_token(m, mut s, id)? }
+    let next: Option<i32> = if req.want_next_token {
+        match req.sampling {
+            .Some(params) => {
+                if params.temperature <= 0.0 { .Some(basalt.kernels.greedy(logits)?.to_i32()) }
+                else {
+                    let seen: Vec<u64> = []
+                    for i in 0..req.history_len.to_u64() {
+                        if req.history[i] >= 0 { seen.push(req.history[i].to_u64()) }
+                    }
+                    let adjusted = basalt.kernels.penalize(logits, seen, params.repeat_penalty, params.presence_penalty, params.frequency_penalty)?
+                    let distribution = basalt.kernels.distribution(adjusted, params.temperature, if params.top_k > 0 { params.top_k.to_u64() } else { 0 }, params.top_p, params.min_p)?
+                    let rng = basalt.kernels.SamplerRng { state: params.seed.wrapping_add(s.position.to_u64()) }
+                    .Some(basalt.kernels.draw(mut rng, distribution)?.to_i32())
+                }
+            },
+            .None => .Some(basalt.kernels.greedy(logits)?.to_i32())
+        }
+    } else { .None }
+    result(if req.want_logits { move logits } else { [] }, next)
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.pos != s.position || req.total_tokens < 0 || req.total_tokens.to_u64() != req.tokens.len() || req.pos > m.context - req.tokens.len().to_i64() {
+        return basalt.core.Result { status: .Refused, message: "prefill cannot fit", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+    }
+    let vocab = basalt.artifact.tensor(m.file, "token_embd.weight")?.dims[1]
+    for id in req.tokens { if id < 0 || id.to_u64() >= vocab { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside vocabulary" } } }
+    if req.pos == 0 { reset(mut s) }
+    let logits: Vec<f32> = []
+    for id in req.tokens { logits = forward_token(m, mut s, id)? }
+    result(move logits, .None)
+}
+
+/// DSpark cannot be substituted by a greedy main-head token: reject without mutating state.
+pub fn draft_begin(mut m: Model, mut s: Session, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "DSpark drafter requires its separate packed network" }
+}
+pub fn draft_end(mut m: Model, mut s: Session, max_n: i32) -> basalt.model.Drafts fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "DSpark drafter requires its separate packed network" }
+}
+
+priv fn encode_f32(values: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for v in values {
+        let b = v.to_bits()
+        bytes.push((b & 255).to_u8())
+        bytes.push(((b >> 8) & 255).to_u8())
+        bytes.push(((b >> 16) & 255).to_u8())
+        bytes.push(((b >> 24) & 255).to_u8())
+    }
+    bytes
+}
+priv fn decode_f32(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "DeepSeek checkpoint", message: "unaligned f32 state" } }
+    let values: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let at = i * 4
+        let bits = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+        values.push(std.f32.from_bits(bits))
+    }
+    values
+}
+
+pub fn save_cells(mut s: Session, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    if positions != s.position { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "checkpoint must cover current state" } }
+    let cells: Vec<basalt.core.ConversationKv> = []
+    for i in 0..s.compressed_keys.len() {
+        cells.push(basalt.core.ConversationKv { layer: i.to_i32(), page_size: 1, cells: positions, key: encode_f32(s.compressed_keys[i]), value: encode_f32(s.compressed_values[i]) })
+    }
+    cells
+}
+pub fn restore_cells(mut s: Session, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    if positions < 0 || kv.len() != s.compressed_keys.len() { fail basalt.core.EngineError.Malformed { area: "DeepSeek checkpoint", message: "layer count or position" } }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for i in 0..kv.len() {
+        if kv[i].layer != i.to_i32() || kv[i].cells != positions || kv[i].page_size != 1 {
+            fail basalt.core.EngineError.Malformed { area: "DeepSeek checkpoint", message: "layer order or cells" }
+        }
+        keys.push(decode_f32(kv[i].key)?)
+        values.push(decode_f32(kv[i].value)?)
+    }
+    s.compressed_keys = keys
+    s.compressed_values = values
+    s.position = positions
+    s.history = []
+}
+pub fn running_state(mut s: Session, pos: i64, save: bool) -> basalt.model.RunningState fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "running state", message: "position mismatch" } }
+    if pos > 0 { fail basalt.core.EngineError.Unsupported { feature: "DeepSeek mHC running-state serialization requires packed coefficients" } }
+    basalt.model.RunningState { head: [], regions: [], stream: basalt.kernels.StreamId { value: 0 } }
+}
+pub fn running_restored(mut s: Session, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    if pos != s.position || head.len() != 0 { fail basalt.core.EngineError.Malformed { area: "DeepSeek running state", message: "unexpected state head" } }
+    if pos > 0 { fail basalt.core.EngineError.Unsupported { feature: "DeepSeek mHC running-state restoration requires packed coefficients" } }
+}
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: s.lookups, lookups: s.lookups, offloaded: 0, files: 0 }
+}

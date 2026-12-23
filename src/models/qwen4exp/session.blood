@@ -1,0 +1,57 @@
+namespace basalt.models.qwen4exp
+
+priv fn ok(next: Option<i32>, logits: Vec<f32>) -> basalt.core.Result {
+    basalt.core.Result { status: .Ok, message: "", next_token: next, row_tokens: [], logits, tree_accepted: .None }
+}
+
+/// No state change on refusal; a forward failure is an error, not an admission refusal.
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.tokens.len() == 0 || req.history_len < 0 || req.history_len.to_u64() > req.history.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "decode", message: "invalid window or history" }
+    }
+    let pos = req.pos.to_u64()
+    if pos > m.geometry.context || req.tokens.len() > m.geometry.context - pos {
+        return basalt.core.Result { status: .Refused, message: "context limit", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+    }
+    if pos == 0 {
+        s.position = 0
+        s.history = []
+        s.keys = []
+        s.values = []
+        s.index_keys = []
+        s.recurrent = []
+        s.conv = []
+    }
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "decode.pos", message: "position differs from session" } }
+    if s.keys.len() == 0 {
+        for _ in 0..m.geometry.layers {
+            s.keys.push([])
+            s.values.push([])
+            s.index_keys.push([])
+            s.recurrent.push([])
+            s.conv.push([])
+        }
+    }
+    let logits: Vec<f32> = []
+    for token in req.tokens {
+        logits = token_forward(mut m, mut s, token, s.position)?
+        s.history.push(token)
+        s.position += 1
+    }
+    let next: Option<i32> = if req.want_next_token { .Some(basalt.kernels.greedy(logits.view_of())?.to_i32()) } else { .None }
+    if req.want_logits { ok(next, logits) } else { ok(next, []) }
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.total_tokens < 0 || req.total_tokens.to_u64() < req.tokens.len() || req.pos < 0 || req.chunk_rows < 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "invalid chunk" }
+    }
+    let d = basalt.core.DecodeRequest { tokens: req.tokens.clone(), pos: req.pos, want_next_token: false,
+        want_row_tokens: false, want_logits: !req.more, sampling: .None, history: [], history_len: 0,
+        drawn_drafts: false, want_tree_accepted: false }
+    decode_window(mut m, mut s, d)?
+}
+
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 }
+}

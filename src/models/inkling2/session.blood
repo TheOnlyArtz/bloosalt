@@ -1,0 +1,98 @@
+namespace basalt.models.inkling2
+
+priv fn ok(logits: Vec<f32>, next: Option<i32>, rows: Vec<i32>) -> basalt.core.Result {
+    basalt.core.Result { status: .Ok, message: "", next_token: next, row_tokens: move rows, logits: move logits, tree_accepted: .None }
+}
+
+priv fn reset(mut s: Session) {
+    s.position = 0
+    s.expert_lookups = 0
+    s.history = []
+    s.draft_ids = []
+    s.draft_confidence = []
+    for i in 0..s.visit_keys.len() {
+        s.visit_keys[i] = []
+        s.visit_values[i] = []
+        s.convolutions[i] = []
+    }
+}
+
+/// A prelude is visited once; each middle pass rereads the prelude and uses separate cache slots.
+pub fn forward_draft_token(m: Model, mut s: Session, id: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let x = embedding(m, id)?
+    let pre = x.clone()
+    let current_pass: i32 = 0
+    for visit in m.visits {
+        if visit.pass > current_pass {
+            x = pre.clone()
+            current_pass = visit.pass
+        }
+        x = visit_forward(m, mut s, visit, x.view_of())?
+        if visit.layer == 5 { pre = x.clone() }
+    }
+    output_logits(m, x.view_of())?
+}
+
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.tokens.len() == 0 || req.pos > m.context || req.tokens.len() > (m.context - req.pos).to_u64() || req.history_len < 0 || req.history_len.to_u64() > req.history.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "decode", message: "invalid window or history length" }
+    }
+    if req.pos != 0 && req.pos != s.position {
+        return basalt.core.Result { status: .Refused, message: "Inkling KV prefix does not match window", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+    }
+    for id in req.tokens { if id < 0 || id.to_u64() >= m.vocab { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside vocabulary" } } }
+    if req.pos == 0 { reset(mut s) }
+    let rows: Vec<i32> = []
+    let logits: Vec<f32> = []
+    for id in req.tokens {
+        logits = forward_draft_token(m, mut s, id)?
+        s.history.push(id)
+        s.position += 1
+        if req.want_row_tokens { rows.push(basalt.kernels.greedy(logits.view_of())?.to_i32()) }
+    }
+    if !req.want_next_token && !req.want_logits { return ok([], .None, move rows) }
+    for i in 0..logits.len() { logits[i] += s.bias[i] }
+    let chosen: Option<i32> = if !req.want_next_token { .None } else {
+        match req.sampling {
+            .None => .Some(basalt.kernels.greedy(logits.view_of())?.to_i32()),
+            .Some(p) => {
+                let seen: Vec<u64> = []
+                for t in req.history { if t >= 0 { seen.push(t.to_u64()) } }
+                let penalized = basalt.kernels.penalize(logits.view_of(), seen.view_of(), p.repeat_penalty, p.presence_penalty, p.frequency_penalty)?
+                if p.temperature <= 0.0 { .Some(basalt.kernels.greedy(penalized.view_of())?.to_i32()) }
+                else {
+                    let dist = basalt.kernels.distribution(penalized.view_of(), p.temperature, if p.top_k < 0 { 0 } else { p.top_k.to_u64() }, p.top_p, p.min_p)?
+                    .Some(basalt.kernels.draw(mut s.rng, dist.view_of())?.to_i32())
+                }
+            }
+        }
+    }
+    if req.want_logits { ok(move logits, chosen, move rows) } else { ok([], chosen, move rows) }
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos < 0 || req.total_tokens < 0 || req.total_tokens.to_u64() < req.tokens.len() || req.chunk_rows < 0 || req.rows_after < 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "invalid chunk" }
+    }
+    decode_window(mut m, mut s, basalt.core.DecodeRequest {
+        tokens: req.tokens.clone(), pos: req.pos, want_next_token: false, want_row_tokens: false,
+        want_logits: false, sampling: .None, history: [], history_len: 0,
+        drawn_drafts: false, want_tree_accepted: false
+    })?
+}
+
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: s.expert_lookups, lookups: s.expert_lookups, offloaded: 0, files: 0 }
+}
+
+pub fn max_window(m: Model) -> i64 { m.context }
+pub fn max_verify_window(m: Model) -> i64 { m.context }
+pub fn window_limit(m: Model) -> i64 { m.context }
+pub fn own_window(m: Model) -> i64 { m.context }
+
+pub fn set_logit_bias(mut s: Session, bias: Vec<f32>) fails { basalt.core.EngineError } {
+    if bias.len() != s.bias.len() { fail basalt.core.EngineError.InvalidConfig { field: "logit_bias", message: "vocabulary length mismatch" } }
+    s.bias = bias.clone()
+}
+
+pub fn set_history(mut s: Session, history: Vec<i32>) { s.history = history.clone() }

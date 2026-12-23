@@ -7,6 +7,8 @@ pub struct Model {
     pub context: i64,
     pub experts: i64,
     pub used: i64,
+    pub dense_layers: i64,
+    pub dense_width: i64,
     pub vocab: u64
 }
 
@@ -43,6 +45,11 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     let shared = number(file, "expert_shared_count")?
     let expert_width = number(file, "expert_feed_forward_length")?
     let expert_latent = number(file, "expert_latent_length")?
+    let dense_layers = number(file, "leading_dense_block_count")?
+    let dense_width = number(file, "feed_forward_length")?
+    if dense_layers < 0 || dense_layers >= layers || (dense_layers > 0 && dense_width <= 0) {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "leading dense layer geometry" }
+    }
     if layers <= 0 || width <= 0 || width % 32 != 0 || context <= 0 || experts <= 0 || experts > 512 || used <= 0 || used > 16 || used > experts || latent != 512 || qk != 256 || value != 256 || rope != 64 || streams != 4 || shared != 1 || expert_width != expert_latent || expert_latent <= 0 {
         fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "incompatible four-stream MLA and expert geometry" }
     }
@@ -52,7 +59,15 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     if embedding.dims.len() != 2 || output.dims.len() != 2 || embedding.dims[0] != width.to_u64() || output.dims[0] != embedding.dims[0] || embedding.dims[1] != output.dims[1] {
         fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "embedding and output matrices have incompatible shape" }
     }
-    Model { file: move file, layers, width, context, experts, used, vocab: embedding.dims[1] }
+    for layer in 0..dense_layers.to_u64() {
+        let gate = basalt.artifact.tensor(file, "blk.$layer.ffn_gate.weight")?
+        let up = basalt.artifact.tensor(file, "blk.$layer.ffn_up.weight")?
+        let down = basalt.artifact.tensor(file, "blk.$layer.ffn_down.weight")?
+        if gate.dims != [width.to_u64(), dense_width.to_u64()] || up.dims != gate.dims || down.dims != [dense_width.to_u64(), width.to_u64()] {
+            fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "dense FFN tensor geometry" }
+        }
+    }
+    Model { file: move file, layers, width, context, experts, used, dense_layers, dense_width, vocab: embedding.dims[1] }
 }
 
 pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {

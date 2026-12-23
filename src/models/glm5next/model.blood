@@ -9,7 +9,11 @@ pub struct Geometry {
     pub sinkhorn_steps: i64, pub context: i64
 }
 pub struct Model { pub file: basalt.artifact.ModelFile, pub geometry: Geometry }
-pub struct Session { pub position: i64, pub recurrent: Vec<Vec<f32>>, pub cells: Vec<basalt.core.ConversationKv> }
+pub struct Session {
+    pub position: i64, pub recurrent: Vec<Vec<f32>>, pub convolution: Vec<Vec<f32>>,
+    pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>>,
+    pub cells: Vec<basalt.core.ConversationKv>, pub last_logits: Vec<f32>
+}
 
 priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
     basalt.artifact.metadata_i64(file, "glm5-next.$key") ?? fail basalt.core.EngineError.Malformed { area: "glm5next", message: "missing geometry key $key" }
@@ -18,7 +22,7 @@ priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.
 /// No borrowed metadata is retained: the model owns the validated artifact's backing bytes.
 pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
     let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? ""
-    if arch != "glm5-next" && arch != "glm5next" {
+    if arch != "glm5-next" && arch != "glm5next" && arch != "glm-5.3-flash" {
         fail basalt.core.EngineError.Unsupported { feature: "not a glm5-next model" }
     }
     let blocks = number(file, "block_count")?
@@ -64,5 +68,15 @@ pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Sessio
     if slot != 0 || req.sessions > 1 || m.geometry.blocks <= 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "slot", message: "GLM supports exactly one running session" }
     }
-    Session { position: 0, recurrent: [], cells: [] }
+    let recurrent: Vec<Vec<f32>> = []
+    let convolution: Vec<Vec<f32>> = []
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for _ in 0..(m.geometry.blocks - m.geometry.nextn).to_u64() {
+        recurrent.push([])
+        convolution.push([])
+        keys.push([])
+        values.push([])
+    }
+    Session { position: 0, recurrent, convolution, keys, values, cells: [], last_logits: [] }
 }

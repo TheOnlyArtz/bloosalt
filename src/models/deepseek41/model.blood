@@ -18,7 +18,8 @@ pub struct Session {
     pub position: i64,
     pub history: Vec<i32>,
     pub compressed_keys: Vec<Vec<f32>>,
-    pub compressed_values: Vec<Vec<f32>>
+    pub compressed_values: Vec<Vec<f32>>,
+    pub lookups: i64
 }
 
 priv fn required(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
@@ -57,5 +58,11 @@ pub fn load(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Mo
 pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
     if req.sessions <= 0 || m.layers <= 0 { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "no session slots configured" } }
     if slot >= req.sessions.to_u64() { fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" } }
-    Session { slot, position: 0, history: [], compressed_keys: [], compressed_values: [] }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for _ in 0..m.layers {
+        keys.push([])
+        values.push([])
+    }
+    Session { slot, position: 0, history: [], compressed_keys: keys, compressed_values: values, lookups: 0 }
 }

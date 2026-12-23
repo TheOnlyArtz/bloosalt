@@ -1,0 +1,202 @@
+namespace basalt.models.qwen4exp
+
+/// Decode a GGML-axis tensor through the shared checked CPU dequantizer.
+priv fn weights(m: Model, name: str) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(m.file, name)?
+    let src = basalt.artifact.bytes(m.file, t)?
+    let w = basalt.kernels.dequantize(t.dtype, src.view_of())?
+    let size: u64 = 1
+    for d in t.dims {
+        if d == 0 || size > std.u64.MAX / d { fail basalt.core.EngineError.Overflow { operation: "qwen4exp weight shape" } }
+        size *= d
+    }
+    if w.len() != size { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "weight size $name" } }
+    w
+}
+
+priv fn linear(m: Model, x: [f32], name: str) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(m.file, name)?
+    if t.dims.len() != 2 || t.dims[0] != x.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "matrix dimensions $name" } }
+    let w = weights(m, name)?
+    project(x, w.view_of(), t.dims[1])?
+}
+
+priv fn add(mut x: Vec<f32>, y: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if x.len() != y.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "residual width" } }
+    for i in 0..x.len() { x[i] += y[i] }
+    x
+}
+
+/// A single sparse attention layer with an independent cache per layer and slot.
+/// Scores are pooled in four-cell blocks, except the causal incomplete last block.
+priv fn qsa(mut m: Model, mut s: Session, layer: u64, x: [f32], pos: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let prefix = "blk.$layer."
+    let q = linear(m, x, "${prefix}attn_q.weight")?
+    let k = linear(m, x, "${prefix}attn_k.weight")?
+    let v = linear(m, x, "${prefix}attn_v.weight")?
+    let dim: u64 = 256
+    if q.len() != m.geometry.heads * dim || k.len() != m.geometry.kv_heads * dim || v.len() != k.len() {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "QSA head widths" }
+    }
+    for item in k { s.keys[layer].push(item) }
+    for item in v { s.values[layer].push(item) }
+    let selected: Vec<u64> = []
+    // Indexer selection requires its own projections: do not silently replace it with dense attention.
+    let iq = linear(m, x, "${prefix}indexer.q_proj.weight")?
+    let ik = linear(m, x, "${prefix}indexer.k_proj.weight")?
+    if iq.len() != 4 * m.geometry.index_dim || ik.len() != m.geometry.index_dim {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "indexer widths" }
+    }
+    for z in ik { s.index_keys[layer].push(z) }
+    let count = pos + 1
+    if count <= m.geometry.index_top_k {
+        for i in 0..count { selected.push(i) }
+    } else {
+        let scores = Vec.filled<f32>((count / 4) * 4, 0.0)
+        for cell in 0..scores.len() {
+            let score: f32 = 0.0
+            for head in 0..4 {
+                for d in 0..m.geometry.index_dim {
+                    score += iq[head * m.geometry.index_dim + d] * s.index_keys[layer][cell * m.geometry.index_dim + d]
+                }
+            }
+            scores[cell] = score
+        }
+        let picked = sparse_cells(scores.view_of(), m.geometry.index_top_k)?
+        for cell in picked { selected.push(cell) }
+        for cell in scores.len()..count { selected.push(cell) }
+    }
+    let a = attend(q.view_of(), s.keys[layer].view_of(), s.values[layer].view_of(), selected.view_of(), count, m.geometry.heads, m.geometry.kv_heads, dim)?
+    linear(m, a.view_of(), "${prefix}attn_output.weight")?
+}
+
+/// Depthwise causal convolution and normalized gated delta recurrence.
+priv fn gdn(mut m: Model, mut s: Session, layer: u64, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let prefix = "blk.$layer."
+    let raw = linear(m, x, "${prefix}attn_qkv.weight")?
+    let channels = gdn_channels(m.geometry)
+    let kernel = weights(m, "${prefix}ssm_conv1d.weight")?
+    if raw.len() != channels || kernel.len() != channels * 4 {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "GDN convolution width" }
+    }
+    if s.conv[layer].len() == 0 { s.conv[layer] = Vec.filled<f32>(channels * 3, 0.0) }
+    let h = Vec.filled<f32>(channels, 0.0)
+    for c in 0..channels {
+        let sum = raw[c] * kernel[c * 4 + 3]
+        for t in 0..3 { sum += s.conv[layer][c * 3 + t] * kernel[c * 4 + t] }
+        h[c] = silu(sum)
+        s.conv[layer][c * 3] = s.conv[layer][c * 3 + 1]
+        s.conv[layer][c * 3 + 1] = s.conv[layer][c * 3 + 2]
+        s.conv[layer][c * 3 + 2] = raw[c]
+    }
+    let kd: u64 = 128
+    let kh: u64 = 16
+    let vh = m.geometry.gdn_value_heads
+    for head in 0..2 * kh {
+        let norm: f32 = 0.000001
+        for d in 0..kd { norm += h[head * kd + d] * h[head * kd + d] }
+        let inv = 1.0 / norm.sqrt()
+        for d in 0..kd { h[head * kd + d] *= inv }
+    }
+    let a = linear(m, x, "${prefix}ssm_alpha.weight")?
+    let b = linear(m, x, "${prefix}ssm_beta.weight")?
+    let dt = weights(m, "${prefix}ssm_dt.bias")?
+    let decay = weights(m, "${prefix}ssm_a")?
+    if a.len() != vh || b.len() != vh || dt.len() != vh || decay.len() != vh {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "GDN gate width" }
+    }
+    let alpha = Vec.filled<f32>(vh, 0.0)
+    let beta = Vec.filled<f32>(vh, 0.0)
+    for i in 0..vh {
+        alpha[i] = -(a[i] + dt[i]).exp() * decay[i].exp()
+        beta[i] = sigmoid(b[i])
+    }
+    if s.recurrent[layer].len() == 0 { s.recurrent[layer] = Vec.filled<f32>(gdn_state_values(m.geometry), 0.0) }
+    // The step's readout uses the query against the UPDATED state.
+    s.recurrent[layer] = delta_step(s.recurrent[layer].clone(), h[kh * kd..2 * kh * kd],
+        h[2 * kh * kd..channels], alpha.view_of(), beta.view_of(), kh, vh, kd)?
+    let out = Vec.filled<f32>(vh * kd, 0.0)
+    for head in 0..vh {
+        for d in 0..kd {
+            for k in 0..kd {
+                out[head * kd + d] += h[(head % kh) * kd + k] * s.recurrent[layer][(k * vh + head) * kd + d]
+            }
+        }
+    }
+    let norm = weights(m, "${prefix}ssm_norm.weight")?
+    let gated = rms(out.view_of(), norm.view_of(), 0.000001)?
+    let z = linear(m, x, "${prefix}attn_gate.weight")?
+    if z.len() != gated.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "GDN output gate" } }
+    for i in 0..gated.len() { gated[i] *= sigmoid(z[i]) }
+    linear(m, gated.view_of(), "${prefix}ssm_out.weight")?
+}
+
+/// CPU dense feed-forward; the fused experts are not silently interpreted as dense matrices.
+priv fn feed(mut m: Model, x: [f32], layer: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let prefix = "blk.$layer."
+    let has_router = false
+    for t in m.file.tensors { if t.name == "${prefix}ffn_gate_inp.weight" { has_router = true } }
+    if has_router {
+        let logits = linear(m, x, "${prefix}ffn_gate_inp.weight")?
+        if logits.len() != m.geometry.experts { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "router width" } }
+        let selected = route(logits.view_of(), m.geometry.top_k, true)?
+        let result = Vec.filled<f32>(x.len(), 0.0)
+        let gt = basalt.artifact.tensor(m.file, "${prefix}ffn_gate_exps.weight")?
+        let ut = basalt.artifact.tensor(m.file, "${prefix}ffn_up_exps.weight")?
+        let dt = basalt.artifact.tensor(m.file, "${prefix}ffn_down_exps.weight")?
+        let width = m.geometry.expert_width
+        if gt.dims.len() != 3 || gt.dims[0] != x.len() || gt.dims[1] != width || gt.dims[2] != logits.len() ||
+            ut.dims != gt.dims || dt.dims.len() != 3 || dt.dims[0] != width || dt.dims[1] != x.len() || dt.dims[2] != logits.len() {
+            fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "expert tensor geometry" }
+        }
+        let gw = weights(m, "${prefix}ffn_gate_exps.weight")?
+        let uw = weights(m, "${prefix}ffn_up_exps.weight")?
+        let dw = weights(m, "${prefix}ffn_down_exps.weight")?
+        let span = x.len() * width
+        for i in 0..selected.ids.len() {
+            let id = selected.ids[i]
+            let y = expert(x, gw[id * span..(id + 1) * span], uw[id * span..(id + 1) * span], dw[id * span..(id + 1) * span], width)?
+            for j in 0..x.len() { result[j] += selected.weights[i] * y[j] }
+        }
+        let sg = linear(m, x, "${prefix}ffn_gate_shexp.weight")?
+        let su = linear(m, x, "${prefix}ffn_up_shexp.weight")?
+        if sg.len() != su.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "shared expert width" } }
+        let shared = Vec.filled<f32>(sg.len(), 0.0)
+        for i in 0..shared.len() { shared[i] = silu(sg[i]) * su[i] }
+        let sy = linear(m, shared.view_of(), "${prefix}ffn_down_shexp.weight")?
+        let scalar = weights(m, "${prefix}ffn_gate_inp_shexp.weight")?
+        if scalar.len() != x.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "shared gate width" } }
+        let z: f32 = 0.0
+        for j in 0..x.len() { z += scalar[j] * x[j] }
+        for j in 0..x.len() { result[j] += sigmoid(z) * sy[j] }
+        return result
+    }
+    let gate = linear(m, x, "${prefix}ffn_gate.weight")?
+    let up = linear(m, x, "${prefix}ffn_up.weight")?
+    if gate.len() != up.len() { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "FFN width" } }
+    let z = Vec.filled<f32>(gate.len(), 0.0)
+    for i in 0..z.len() { z[i] = silu(gate[i]) * up[i] }
+    linear(m, z.view_of(), "${prefix}ffn_down.weight")?
+}
+
+/// CPU token forward; all cache writes are preceded by request validation in decode_window.
+/// Packs with hyper-connections must be rejected at load until their stream mixing is wired.
+pub fn token_forward(mut m: Model, mut s: Session, token: i32, pos: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if token < 0 || token.to_u64() >= m.vocab || pos >= m.geometry.context || pos != s.position {
+        fail basalt.core.EngineError.InvalidConfig { field: "token", message: "token or position outside model" }
+    }
+    let embedding = weights(m, "token_embd.weight")?
+    let hidden = m.geometry.hidden
+    let x = Vec.filled<f32>(hidden, 0.0)
+    for i in 0..hidden { x[i] = embedding[token.to_u64() * hidden + i] }
+    for layer in 0..m.geometry.layers {
+        let mixed = if is_qsa(layer) { qsa(mut m, mut s, layer, x.view_of(), pos)? }
+            else { gdn(mut m, mut s, layer, x.view_of())? }
+        x = add(move x, mixed.view_of())?
+        let ff = feed(mut m, x.view_of(), layer)?
+        x = add(move x, ff.view_of())?
+    }
+    let norm = weights(m, "output_norm.weight")?
+    let final_x = rms(x.view_of(), norm.view_of(), 0.00001)?
+    linear(m, final_x.view_of(), "output.weight")?
+}

@@ -1,0 +1,54 @@
+namespace basalt.models.deepseek41
+
+priv fn fixture_tensor(mut bytes: Vec<u8>, mut tensors: Vec<basalt.artifact.Tensor>, name: str, move dims: Vec<u64>, values: [f32]) {
+    let start = bytes.len()
+    for value in values {
+        let b = value.to_bits()
+        bytes.push((b & 255).to_u8())
+        bytes.push(((b >> 8) & 255).to_u8())
+        bytes.push(((b >> 16) & 255).to_u8())
+        bytes.push(((b >> 24) & 255).to_u8())
+    }
+    tensors.push(basalt.artifact.Tensor { name: name.to_owned(), dtype: .F32, dims: move dims, shard: 0, offset: start, bytes: bytes.len() - start })
+}
+
+test "one layer with zero attention and experts preserves embeddings through the output head" {
+    let bytes: Vec<u8> = []
+    let tensors: Vec<basalt.artifact.Tensor> = []
+    fixture_tensor(mut bytes, mut tensors, "token_embd.weight", [2, 2], [1.0, 0.0, 0.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "output.weight", [2, 2], [1.0, 0.0, 0.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "output_norm.weight", [2], [1.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.attn_norm.weight", [2], [1.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.ffn_norm.weight", [2], [1.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.attn_q_a_norm.weight", [2], [1.0, 1.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.attn_kv_a_norm.weight", [2], [1.0, 1.0])
+    for suffix in ["attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight"] {
+        fixture_tensor(mut bytes, mut tensors, "blk.0.$suffix", [2, 2], [0.0, 0.0, 0.0, 0.0])
+    }
+    fixture_tensor(mut bytes, mut tensors, "blk.0.ffn_down_shexp.weight", [2, 2], [0.0, 0.0, 0.0, 0.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.ffn_gate_inp.weight", [2, 1], [0.0, 0.0])
+    fixture_tensor(mut bytes, mut tensors, "blk.0.exp_probs_b.bias", [1], [0.0])
+    for suffix in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
+        fixture_tensor(mut bytes, mut tensors, "blk.0.$suffix", [2, 2, 1], [0.0, 0.0, 0.0, 0.0])
+    }
+    fixture_tensor(mut bytes, mut tensors, "blk.0.ffn_down_exps.weight", [2, 2, 1], [0.0, 0.0, 0.0, 0.0])
+    let file = basalt.artifact.ModelFile { shards: [move bytes], tensors: move tensors, metadata: [], sections: [] }
+    let m = Model { file: move file, layers: 1, embedding: 2, experts: 1, used: 1, context: 8, kv_fp8: false, skip_prompt: false }
+    let s = Session { slot: 0, position: 0, history: [], compressed_keys: [[]], compressed_values: [[]], lookups: 0 }
+    let logits = forward_token(m, mut s, 0)?
+    assert logits[0] > 1.41 && logits[0] < 1.42
+    assert logits[1] == 0.0
+    assert s.position == 1
+    assert s.compressed_keys[0].len() == 2
+    assert expert_counts(s).lookups == 1
+}
+
+test "checkpoint round trips floating point cache rows without losing their bits" {
+    let s = Session { slot: 0, position: 1, history: [1], compressed_keys: [[0.5, -1.25]], compressed_values: [[2.0, 3.0]], lookups: 0 }
+    let saved = save_cells(mut s, 1)?
+    let dest = Session { slot: 1, position: 0, history: [], compressed_keys: [[]], compressed_values: [[]], lookups: 0 }
+    restore_cells(mut dest, saved, 1)?
+    assert dest.compressed_keys[0] == [0.5f32, -1.25f32]
+    assert dest.compressed_values[0] == [2.0f32, 3.0f32]
+    assert dest.position == 1
+}

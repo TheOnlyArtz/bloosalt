@@ -6,10 +6,11 @@ pub struct Geometry {
     pub head_window: i64, pub head_full: i64, pub window: i64,
     pub experts: i64, pub experts_used: i64, pub expert_width: i64,
     pub context: i64, pub softcap: f32, pub epsilon: f32,
-    pub partial_rotary: f32, pub k_eq_v: bool
+    pub partial_rotary: f32, pub k_eq_v: bool, pub pattern: Vec<bool>, pub embed_scale: f32, pub rope_full: f32, pub rope_swa: f32
 }
 pub struct Model { pub file: basalt.artifact.ModelFile, pub geometry: Geometry }
-pub struct Session { pub slot: u64, pub position: i64, pub cells: Vec<basalt.core.ConversationKv> }
+pub struct LayerCache { pub keys: Vec<f32>, pub values: Vec<f32>, pub first: i64 }
+pub struct Session { pub slot: u64, pub position: i64, pub cells: Vec<basalt.core.ConversationKv>, pub cache: Vec<LayerCache>, pub last_logits: Vec<f32>, pub bias: Vec<f32> }
 
 priv fn number(file: basalt.artifact.ModelFile, suffix: str) -> i64 fails { basalt.core.EngineError } {
     let key = "gemma4.$suffix"
@@ -65,13 +66,17 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     let softcap = real(file, "final_logit_softcapping")?
     let epsilon = real(file, "attention.layer_norm_rms_epsilon")?
     let partial_rotary = real(file, "rope.partial_rotary_factor")?
-    let k_eq_v = optional(file, "attention.k_eq_v") != 0
+    let k_eq_v = bool_meta(file, "attention.k_eq_v")
+    let pattern = layer_pattern(file, layers)?
+    let embed_scale = real(file, "embedding_scale")?
+    let rope_full = real(file, "rope.freq_base")?
+    let rope_swa = real(file, "rope.freq_base_swa")?
     if softcap <= 0.0 || epsilon <= 0.0 || partial_rotary < 0.0 || partial_rotary > 1.0 {
         fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid norm, RoPE or softcap" }
     }
     let geometry = Geometry { layers, width, vocab, feed_forward, heads, kv_window, kv_full,
         head_window, head_full, window, experts, experts_used: used, expert_width, context,
-        softcap, epsilon, partial_rotary, k_eq_v }
+        softcap, epsilon, partial_rotary, k_eq_v, pattern, embed_scale, rope_full, rope_swa }
     Model { file: move file, geometry }
 }
 
@@ -79,5 +84,7 @@ pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Sessio
     if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "slot", message: "outside configured sessions" }
     }
-    Session { slot, position: 0, cells: [] }
+    let cache: Vec<LayerCache> = []
+    for _ in 0..m.geometry.layers { cache.push(LayerCache { keys: [], values: [], first: 0 }) }
+    Session { slot, position: 0, cells: [], cache, last_logits: [], bias: [] }
 }

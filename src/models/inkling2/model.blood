@@ -5,7 +5,13 @@ pub struct Model {
     pub visits: Vec<Visit>,
     pub width: i64,
     pub context: i64,
-    pub vocab: u64
+    pub vocab: u64,
+    pub experts: u64,
+    pub used: u64,
+    pub ff: u64,
+    pub embedding: Vec<f32>,
+    pub head: Vec<f32>,
+    pub final_norm: Vec<f32>
 }
 
 pub struct Session {
@@ -14,7 +20,12 @@ pub struct Session {
     pub history: Vec<i32>,
     pub visit_keys: Vec<Vec<f32>>,
     pub visit_values: Vec<Vec<f32>>,
-    pub convolutions: Vec<Vec<f32>>
+    pub convolutions: Vec<Vec<f32>>,
+    pub bias: Vec<f32>,
+    pub rng: basalt.kernels.SamplerRng,
+    pub draft_ids: Vec<i32>,
+    pub draft_confidence: Vec<f32>,
+    pub expert_lookups: i64
 }
 
 priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
@@ -38,6 +49,12 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     let passes = basalt.artifact.metadata_i64(file, "inkling2.loop.count") ?? 1
     if passes <= 0 { fail basalt.core.EngineError.Malformed { area: "inkling2", message: "invalid loop pass count" } }
     let context = number(file, "context_length")?
+    let experts = number(file, "expert_count")?
+    let used = number(file, "expert_used_count")?
+    let ff = number(file, "expert_feed_forward_length")?
+    if used > experts || used > 16 || experts > 512 || experts % 32 != 0 {
+        fail basalt.core.EngineError.Malformed { area: "inkling2", message: "invalid routed expert geometry" }
+    }
     if layers != 24 || width != 2304 || heads != 24 || kv_heads != 8 || head_width != 128 || window != 1024 || layers > 2147483647 || block > 2147483647 || start > 2147483647 || end > 2147483647 || passes > 2147483647 {
         fail basalt.core.EngineError.Malformed { area: "inkling2", message: "unsupported Inkling layer or attention layout" }
     }
@@ -49,12 +66,22 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     if embedding.dtype != .BF16 || output.dtype != .BF16 || embedding.dims.len() != 2 || output.dims.len() != 2 || embedding.dims[0] != width.to_u64() || output.dims[0] != embedding.dims[0] || embedding.dims[1] != output.dims[1] {
         fail basalt.core.EngineError.Malformed { area: "inkling2", message: "embedding and output require matching BF16 matrices" }
     }
-    Model { file: move file, visits: move visits, width, context, vocab: embedding.dims[1] }
+    let store = basalt.core.WeightStore.from_file(file.clone())
+    let emb = basalt.core.materialize(store, basalt.core.TensorSpec { name: "token_embd.weight", shape: basalt.core.TensorShape { dims: embedding.dims.clone() }, dtype: embedding.dtype, offset: embedding.offset })?
+    let head = basalt.core.materialize(store, basalt.core.TensorSpec { name: "output.weight", shape: basalt.core.TensorShape { dims: output.dims.clone() }, dtype: output.dtype, offset: output.offset })?
+    let norm = read_weight(file, "output_norm.weight", width.to_u64())?
+    Model { file: move file, visits: move visits, width, context, vocab: embedding.dims[1], experts: experts.to_u64(), used: used.to_u64(), ff: ff.to_u64(), embedding: move emb, head: move head, final_norm: move norm }
 }
 
 pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
     if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.visits.len() == 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
     }
-    Session { slot, position: 0, history: [], visit_keys: [], visit_values: [], convolutions: [] }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    let conv: Vec<Vec<f32>> = []
+    for _ in m.visits { keys.push([]); values.push([]); conv.push([]) }
+    let bias: Vec<f32> = []
+    for _ in 0..m.vocab { bias.push(0.0) }
+    Session { slot, position: 0, history: [], visit_keys: move keys, visit_values: move values, convolutions: move conv, bias: move bias, rng: basalt.kernels.SamplerRng { state: slot + 1 }, draft_ids: [], draft_confidence: [], expert_lookups: 0 }
 }

@@ -1,0 +1,23 @@
+namespace basalt.models.hy4flash
+
+test "Hy4 dense SwiGLU uses gate times up then output projection" {
+    let y = dense_ffn([1.0f32, 2.0f32], [0.0f32, 1.0f32], [2.0f32, 3.0f32], [4.0f32, 5.0f32], 1)?
+    let activated = 2.0f32 * 3.0f32 / (1.0f32 + (-2.0f32).exp())
+    assert (y[0] - 4.0f32 * activated).abs() < 0.0001f32
+    assert (y[1] - 5.0f32 * activated).abs() < 0.0001f32
+}
+test "Hy4 router ranks by biased sigmoid but weights by raw sigmoid" {
+    let r = route([1.0f32], [0.0f32, 2.0f32, -1.0f32], [0.5f32, 0.0f32, 0.0f32], 3, 2, 2.0f32)?
+    assert r.ids[0] == 0 && r.ids[1] == 1
+    assert (r.weights[0] - 1.0f32).abs() < 0.0001f32
+    assert (r.weights[1] - 1.761594f32).abs() < 0.0001f32
+}
+test "Hy4 routed experts sum in latent space before projecting and adding shared" {
+    let y = moe_tail([5.0f32], [1.0f32], [0.0f32, 0.0f32], [2.0f32, 4.0f32], [3.0f32, 5.0f32], [2.0f32], [0u64, 1u64], [1.0f32, 0.5f32], 1)?
+    // sigmoid(0)*2*3 + 0.5*sigmoid(0)*4*5 = 8; output = 5 + 2*8
+    assert (y[0] - 21.0f32).abs() < 0.0001f32
+}
+test "Hy4 indexed attention reads selected positions rather than contiguous prefix" {
+    let y = indexed_attention([0.0f32], [1.0f32, 2.0f32, 3.0f32], [10.0f32, 20.0f32, 30.0f32], [0u64, 2u64], 1, 1)?
+    assert (y[0] - 20.0f32).abs() < 0.0001f32
+}

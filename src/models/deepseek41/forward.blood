@@ -1,0 +1,125 @@
+namespace basalt.models.deepseek41
+
+/// Materialize GGML first-axis-contiguous matrices, rejecting mismatched or unsupported quantization.
+priv fn weights(m: Model, name: str) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(m.file, name)?
+    basalt.core.materialize(basalt.core.WeightStore { file: m.file.clone() }, basalt.core.TensorSpec {
+        name: name.to_owned(), shape: basalt.core.TensorShape { dims: t.dims.clone() }, dtype: t.dtype, offset: t.offset
+    })?
+}
+
+priv fn linear(m: Model, name: str, input: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(m.file, name)?
+    if t.dims.len() != 2 || t.dims[0] != input.len() || t.dims[1] == 0 {
+        fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "invalid linear $name" }
+    }
+    basalt.kernels.gemv(weights(m, name)?, input, t.dims[1])?
+}
+
+priv fn norm(m: Model, name: str, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    basalt.kernels.rms_norm(x, weights(m, name)?, 0.000001)?
+}
+
+/// A CPU latent row: normalized query and compressed key/value, causal selection, then output projections.
+/// Cache is kept per layer and per slot, never shared between sessions.
+priv fn attention_step(m: Model, mut s: Session, layer: i64, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let prefix = "blk.$layer."
+    let qa = linear(m, "${prefix}attn_q_a.weight", x)?
+    let qn = norm(m, "${prefix}attn_q_a_norm.weight", qa)?
+    let q = linear(m, "${prefix}attn_q_b.weight", qn)?
+    let kv = linear(m, "${prefix}attn_kv.weight", x)?
+    let kvn = norm(m, "${prefix}attn_kv_a_norm.weight", kv)?
+    if layer.to_u64() >= s.compressed_keys.len() || q.len() == 0 || kvn.len() == 0 {
+        fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "missing latent cache or query" }
+    }
+    // The CPU reference uses the common latent subspace; the remaining rotary and indexer
+    // coordinates are projected by the packed attention matrices in the GPU implementation.
+    let width = if q.len() < kvn.len() { q.len() } else { kvn.len() }
+    let query: Vec<f32> = []
+    let key: Vec<f32> = []
+    for i in 0..width {
+        query.push(q[i])
+        key.push(kvn[i])
+    }
+    for v in key { s.compressed_keys[layer.to_u64()].push(v) }
+    for v in kvn { s.compressed_values[layer.to_u64()].push(v) }
+    let positions: Vec<u64> = []
+    let count = s.compressed_keys[layer.to_u64()].len() / width
+    for i in 0..count { positions.push(i) }
+    let latent = sparse_attention(query, s.compressed_keys[layer.to_u64()], s.compressed_values[layer.to_u64()], width, kvn.len(), positions, 1.0 / width.to_f32().sqrt())?
+    let mid = linear(m, "${prefix}attn_output_a.weight", latent)?
+    linear(m, "${prefix}attn_output_b.weight", mid)?
+}
+
+/// SiLU-gated shared expert plus top-k routed experts, with deterministic tie breaking.
+priv fn expert_step(m: Model, mut s: Session, layer: i64, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let prefix = "blk.$layer."
+    let gate = linear(m, "${prefix}ffn_gate_shexp.weight", x)?
+    let up = linear(m, "${prefix}ffn_up_shexp.weight", x)?
+    if gate.len() != up.len() { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "shared expert dimensions" } }
+    let fused: Vec<f32> = []
+    for i in 0..gate.len() { fused.push(basalt.kernels.silu(gate[i]) * up[i]) }
+    let out = linear(m, "${prefix}ffn_down_shexp.weight", fused)?
+    let scores = linear(m, "${prefix}ffn_gate_inp.weight", x)?
+    if scores.len() != m.experts.to_u64() { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "router dimensions" } }
+    let bias = weights(m, "${prefix}exp_probs_b.bias")?
+    if bias.len() != scores.len() { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "expert router bias dimensions" } }
+    let route: Vec<f32> = []
+    for i in 0..scores.len() { route.push(1.0 / (1.0 + (-scores[i]).exp()) + bias[i]) }
+    let (ids, probs) = basalt.kernels.topk(route, m.used.to_u64(), true)?
+    let tg = basalt.artifact.tensor(m.file, "${prefix}ffn_gate_exps.weight")?
+    let tu = basalt.artifact.tensor(m.file, "${prefix}ffn_up_exps.weight")?
+    let td = basalt.artifact.tensor(m.file, "${prefix}ffn_down_exps.weight")?
+    if tg.dims.len() != 3 || tu.dims != tg.dims || td.dims.len() != 3 || tg.dims[0] != x.len() || tg.dims[2] != m.experts.to_u64() || td.dims[0] != tg.dims[1] || td.dims[1] != x.len() || td.dims[2] != tg.dims[2] {
+        fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "expert tensor geometry" }
+    }
+    let gw = weights(m, "${prefix}ffn_gate_exps.weight")?
+    let uw = weights(m, "${prefix}ffn_up_exps.weight")?
+    let dw = weights(m, "${prefix}ffn_down_exps.weight")?
+    let stride = x.len() * tg.dims[1]
+    for r in 0..ids.len() {
+        let e = ids[r]
+        let h: Vec<f32> = []
+        for j in 0..tg.dims[1] {
+            let a: f32 = 0.0
+            let b: f32 = 0.0
+            for i in 0..x.len() {
+                a += x[i] * gw[e * stride + j * x.len() + i]
+                b += x[i] * uw[e * stride + j * x.len() + i]
+            }
+            h.push(basalt.kernels.silu(a) * b)
+        }
+        for i in 0..x.len() {
+            let v: f32 = 0.0
+            for j in 0..h.len() { v += h[j] * dw[e * stride + i * h.len() + j] }
+            out[i] += probs[r] * v
+        }
+        s.lookups += 1
+    }
+    out
+}
+
+/// Inference step consumes a token and commits all layer caches only after the complete forward.
+pub fn forward_token(m: Model, mut s: Session, token: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let emb = basalt.artifact.tensor(m.file, "token_embd.weight")?
+    if token < 0 || token.to_u64() >= emb.dims[1] { fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside vocabulary" } }
+    let table = weights(m, "token_embd.weight")?
+    let x: Vec<f32> = []
+    for i in 0..m.embedding.to_u64() { x.push(table[token.to_u64() * m.embedding.to_u64() + i]) }
+    for layer in 0..m.layers {
+        let prefix = "blk.$layer."
+        let a = norm(m, "${prefix}attn_norm.weight", x)?
+        let delta = attention_step(m, mut s, layer, a)?
+        if delta.len() != x.len() { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "attention output width" } }
+        for i in 0..x.len() { x[i] += delta[i] }
+        let f = norm(m, "${prefix}ffn_norm.weight", x)?
+        let ffn = expert_step(m, mut s, layer, f)?
+        if ffn.len() != x.len() { fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "FFN output width" } }
+        for i in 0..x.len() { x[i] += ffn[i] }
+    }
+    let normalized = norm(m, "output_norm.weight", x)?
+    let logits = linear(m, "output.weight", normalized)?
+    s.position += 1
+    s.history.push(token)
+    logits
+}

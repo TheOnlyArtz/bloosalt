@@ -1,0 +1,133 @@
+namespace basalt.models.hy4flash
+
+/// Dequantize the exact GGML first-axis-contiguous tensor, checking its shape before use.
+pub fn weights(file: basalt.artifact.ModelFile, name: str, input: u64, output: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let tensor = basalt.artifact.tensor(file, name)?
+    if tensor.dims.len() != 2 || tensor.dims[0] != input || tensor.dims[1] != output {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "matrix $name has incorrect dimensions" }
+    }
+    let spec = basalt.core.TensorSpec { name, shape: basalt.core.TensorShape { dims: [input, output] }, dtype: tensor.dtype, offset: tensor.offset }
+    basalt.core.materialize(basalt.core.WeightStore { file: file.clone() }, spec)?
+}
+
+/// The embedding is [n_embd, vocab] in GGML order, with contiguous token rows.
+pub fn embedding(file: basalt.artifact.ModelFile, token: i32, width: u64, vocab: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if token < 0 || token.to_u64() >= vocab {
+        fail basalt.core.EngineError.InvalidConfig { field: "token", message: "outside Hy4 vocabulary" }
+    }
+    let table = weights(file, "token_embd.weight", width, vocab)?
+    let row: Vec<f32> = []
+    for i in 0..width { row.push(table[token.to_u64() * width + i]) }
+    row
+}
+
+/// The head maps the final collapsed and normalized stream to every vocabulary logit.
+pub fn head(file: basalt.artifact.ModelFile, hidden: [f32], vocab: u64, epsilon: f32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let norm = basalt.artifact.tensor(file, "output_norm.weight")?
+    if norm.dims.len() != 1 || norm.dims[0] != hidden.len() {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "output norm width" }
+    }
+    let scale = basalt.kernels.dequantize(norm.dtype, basalt.artifact.bytes(file, norm)?)?
+    let x = basalt.kernels.rms_norm(hidden, scale, epsilon)?
+    basalt.kernels.gemv(weights(file, "output.weight", hidden.len(), vocab)?, x, vocab)?
+}
+
+/// Run the dense FFN's three actual pack tensors over an attention-normalized row.
+pub fn dense_block_ffn(file: basalt.artifact.ModelFile, layer: u64, normalized: [f32], expanded: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let width = normalized.len()
+    let gate = weights(file, "blk.$layer.ffn_gate.weight", width, expanded)?
+    let up = weights(file, "blk.$layer.ffn_up.weight", width, expanded)?
+    let down = weights(file, "blk.$layer.ffn_down.weight", expanded, width)?
+    dense_ffn(normalized, gate, up, down, expanded)?
+}
+
+/// The leading Hy4 blocks use ordinary SwiGLU before the four-stream expansion.
+pub fn dense_ffn(x: [f32], gate: [f32], up: [f32], down: [f32], expanded: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let width = x.len()
+    if width == 0 || expanded == 0 || expanded > std.u64.MAX / width || gate.len() != expanded * width || up.len() != gate.len() || down.len() != expanded * width {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash dense FFN", message: "invalid projection dimensions" }
+    }
+    let g = basalt.kernels.gemv(gate, x, expanded)?
+    let u = basalt.kernels.gemv(up, x, expanded)?
+    let hidden: Vec<f32> = []
+    for i in 0..expanded { hidden.push(basalt.kernels.silu(g[i]) * u[i]) }
+    basalt.kernels.gemv(down, hidden, width)?
+}
+
+/// Sigmoid router: rank by biased logit, retain exactly k, then weight by
+/// unbiassed sigmoid and the pack's expert_weights_scale (no softmax).
+pub struct Route { pub ids: Vec<u64>, pub weights: Vec<f32> }
+pub fn route(x: [f32], matrix: [f32], bias: [f32], experts: u64, k: u64, scale: f32) -> Route fails { basalt.core.EngineError } {
+    if experts == 0 || k == 0 || k > experts || bias.len() != experts || x.len() == 0 || experts > std.u64.MAX / x.len() || matrix.len() != experts * x.len() || !scale.is_finite() {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash router", message: "invalid expert geometry" }
+    }
+    let logits = basalt.kernels.gemv(matrix, x, experts)?
+    let chosen: Vec<bool> = []
+    for _ in 0..experts { chosen.push(false) }
+    let ids: Vec<u64> = []
+    let values: Vec<f32> = []
+    for _ in 0..k {
+        let best: u64 = experts
+        let score = -3.402823466e38f32
+        for i in 0..experts {
+            let candidate = 1.0f32 / (1.0f32 + (-logits[i]).exp()) + bias[i]
+            if !chosen[i] && candidate > score { best = i; score = candidate }
+        }
+        if best == experts { fail basalt.core.EngineError.Malformed { area: "hy4flash router", message: "nonfinite routing logits" } }
+        chosen[best] = true
+        ids.push(best)
+        values.push(scale / (1.0f32 + (-logits[best]).exp()))
+    }
+    Route { ids, weights: values }
+}
+
+/// Shared expert is added once; routed experts act on routed_down's latent,
+/// and routed_up maps their weighted sum back into the residual width.
+pub fn moe_tail(shared: [f32], latent: [f32], expert_gates: [f32], expert_ups: [f32], expert_downs: [f32], routed_up: [f32], ids: [u64], weights: [f32], ff: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let n = latent.len()
+    if n == 0 || ff == 0 || ids.len() != weights.len() || ff > std.u64.MAX / n || expert_gates.len() != expert_ups.len() || expert_downs.len() != expert_gates.len() || expert_gates.len() % (ff * n) != 0 || routed_up.len() != n * shared.len() {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash MoE", message: "expert storage dimensions" }
+    }
+    let count = expert_gates.len() / (ff * n)
+    let sum: Vec<f32> = []
+    for _ in 0..n { sum.push(0.0f32) }
+    for j in 0..ids.len() {
+        let id = ids[j]
+        if id >= count { fail basalt.core.EngineError.Malformed { area: "hy4flash MoE", message: "expert index outside blob" } }
+        let at = id * ff * n
+        for f in 0..ff {
+            let gate = 0.0f32
+            let up = 0.0f32
+            for i in 0..n { gate += expert_gates[at + f * n + i] * latent[i]; up += expert_ups[at + f * n + i] * latent[i] }
+            let activation = basalt.kernels.silu(gate) * up * weights[j]
+            for i in 0..n { sum[i] += expert_downs[at + i * ff + f] * activation }
+        }
+    }
+    let projected = basalt.kernels.gemv(routed_up, sum, shared.len())?
+    let out: Vec<f32> = []
+    for i in 0..shared.len() { out.push(shared[i] + projected[i]) }
+    out
+}
+
+/// CPU indexed attention, including the current group. Positions refer to
+/// actual cache rows, not to their ranks in the indexer's selection.
+pub fn indexed_attention(query: [f32], keys: [f32], values: [f32], selected: [u64], key_dim: u64, value_dim: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if key_dim == 0 || value_dim == 0 || query.len() != key_dim || keys.len() % key_dim != 0 || values.len() != keys.len() / key_dim * value_dim || selected.len() == 0 {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash indexed attention", message: "cache geometry" }
+    }
+    let scores: Vec<f32> = []
+    for pos in selected {
+        if pos >= keys.len() / key_dim { fail basalt.core.EngineError.Malformed { area: "hy4flash indexed attention", message: "selected row outside cache" } }
+        let dot = 0.0f32
+        for i in 0..key_dim { dot += query[i] * keys[pos * key_dim + i] }
+        scores.push(dot / key_dim.to_f32().sqrt())
+    }
+    let probs = basalt.kernels.softmax(scores)?
+    let out: Vec<f32> = []
+    for i in 0..value_dim {
+        let total = 0.0f32
+        for j in 0..selected.len() { total += probs[j] * values[selected[j] * value_dim + i] }
+        out.push(total)
+    }
+    out
+}

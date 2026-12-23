@@ -1,0 +1,184 @@
+namespace basalt.models.qwen35
+
+/// Resolve a GGML-axis tensor to an output-major CPU matrix, checking the entire shape.
+priv fn weight(m: Model, name: str, dims: Vec<u64>) -> Vec<f32> fails { basalt.core.EngineError } {
+    let t = basalt.artifact.tensor(m.file, name)?
+    if t.dims != dims { fail basalt.core.EngineError.Malformed { area: name, message: "unexpected tensor dimensions" } }
+    let store = basalt.core.WeightStore { file: m.file.clone() }
+    basalt.core.materialize(store, basalt.core.TensorSpec {
+        name: name.to_owned(), shape: basalt.core.TensorShape { dims: move dims }, dtype: t.dtype, offset: t.offset
+    })?
+}
+
+priv fn project(m: Model, name: str, x: [f32], rows: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let w = weight(m, name, [x.len(), rows])?
+    basalt.kernels.gemv(w, x, rows)?
+}
+
+priv fn norm(m: Model, name: str, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let w = weight(m, name, [x.len()])?
+    basalt.kernels.rms_norm(x, w, 0.000001)?
+}
+
+/// GGML half-split rotary pairs, with the interleaved T/H/W map supplied by metadata.
+priv fn rotate(mut x: Vec<f32>, g: Geometry, pos: i64, base: f64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let d = g.head_width.to_u64()
+    let r = g.rotary_width.to_u64()
+    for h in 0..x.len() / d {
+        for i in 0..r / 2 {
+            let angle = pos.to_f64() / std.f64.pow(base, (2 * i).to_f64() / r.to_f64())
+            let a = h * d + i
+            let b = a + r / 2
+            let left = x[a]
+            let right = x[b]
+            x[a] = left * angle.cos().to_f32() - right * angle.sin().to_f32()
+            x[b] = left * angle.sin().to_f32() + right * angle.cos().to_f32()
+        }
+    }
+    x
+}
+
+priv fn ffn(m: Model, g: Geometry, layer: i64, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let p = "blk.$layer"
+    let suffix = if g.arch == "qwen35moe" { "_shexp" } else { "" }
+    let n = g.feed_forward.to_u64()
+    let gate = project(m, "$p.ffn_gate$suffix", x, n)?
+    let up = project(m, "$p.ffn_up$suffix", x, n)?
+    let fused: Vec<f32> = []
+    for i in 0..n { fused.push(basalt.kernels.silu(gate[i]) * up[i]) }
+    let shared = project(m, "$p.ffn_down$suffix", fused, g.hidden.to_u64())?
+    if g.arch != "qwen35moe" { return shared }
+    let router = project(m, "$p.ffn_gate_inp.weight", x, g.experts.to_u64())?
+    let scores = basalt.kernels.softmax(router)?
+    let (ids, weights) = basalt.kernels.topk(scores, g.selected.to_u64(), true)?
+    let out = shared
+    let shared_gate = project(m, "$p.ffn_gate_inp_shexp.weight", x, 1)?
+    let factor = 1.0 / (1.0 + (-shared_gate[0]).exp())
+    for j in 0..out.len() { out[j] *= factor }
+    for rank in 0..ids.len() {
+        let e = ids[rank]
+        let prefix = "$p.ffn_exps.$e"
+        let eg = project(m, "$prefix.gate", x, g.expert_width.to_u64())?
+        let eu = project(m, "$prefix.up", x, g.expert_width.to_u64())?
+        let activation: Vec<f32> = []
+        for j in 0..eg.len() { activation.push(basalt.kernels.silu(eg[j]) * eu[j]) }
+        let result = project(m, "$prefix.down", activation, g.hidden.to_u64())?
+        for j in 0..out.len() { out[j] += weights[rank] * result[j] }
+    }
+    out
+}
+
+priv fn attention(mut s: Session, m: Model, g: Geometry, layer: i64, x: [f32], pos: i64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let p = "blk.$layer"
+    let dim = g.head_width.to_u64()
+    let qcount = (g.heads * g.head_width).to_u64()
+    let kcount = (g.kv_heads * g.head_width).to_u64()
+    let raw = project(m, "$p.attn_q", x, 2 * qcount)?
+    let q: Vec<f32> = []
+    for h in 0..g.heads.to_u64() {
+        let part = basalt.kernels.rms_norm(raw[h * dim..(h + 1) * dim], weight(m, "$p.attn_q_norm.weight", [dim])?, 0.000001)?
+        for j in 0..dim { q.push(part[j] * (1.0 / (1.0 + (-raw[qcount + h * dim + j]).exp()))) }
+    }
+    let kraw = project(m, "$p.attn_k", x, kcount)?
+    let k: Vec<f32> = []
+    for h in 0..g.kv_heads.to_u64() {
+        let part = basalt.kernels.rms_norm(kraw[h * dim..(h + 1) * dim], weight(m, "$p.attn_k_norm.weight", [dim])?, 0.000001)?
+        for v in part { k.push(v) }
+    }
+    let base = basalt.artifact.metadata_i64(m.file, "${g.arch}.rope.freq_base") ?? 1000000
+    let query = rotate(move q, g, pos, base.to_f64())?
+    let key = rotate(move k, g, pos, base.to_f64())?
+    let v = project(m, "$p.attn_v", x, kcount)?
+    let li = layer.to_u64()
+    for item in key { s.keys[li].push(item) }
+    for item in v { s.values[li].push(item) }
+    let context = basalt.kernels.attention(query, s.keys[li], s.values[li], pos.to_u64(), g.heads.to_u64(), g.kv_heads.to_u64(), dim, dim, 0)?
+    project(m, "$p.attn_output", context, g.hidden.to_u64())?
+}
+
+/// Single-row CPU gated delta recurrence with causal depthwise convolution.
+priv fn gdn(mut s: Session, m: Model, g: Geometry, layer: i64, x: [f32]) -> Vec<f32> fails { basalt.core.EngineError } {
+    let p = "blk.$layer"
+    let state_dim = g.gdn_state.to_u64()
+    let heads = g.gdn_v_heads.to_u64()
+    let channels = ((2 * g.gdn_k_heads + g.gdn_v_heads) * g.gdn_state).to_u64()
+    let raw = project(m, "$p.attn_qkv", x, channels)?
+    let conv = weight(m, "$p.ssm_conv1d.weight", [g.convolution.to_u64(), channels])?
+    let li = layer.to_u64()
+    let tail = s.convolution[li]
+    let mixed: Vec<f32> = []
+    for c in 0..channels {
+        let sum = raw[c] * conv[c * g.convolution.to_u64()]
+        for t in 1..g.convolution.to_u64() {
+            if t <= s.position.to_u64() { sum += tail[(t - 1) * channels + c] * conv[c * g.convolution.to_u64() + t] }
+        }
+        mixed.push(basalt.kernels.silu(sum))
+    }
+    let t = g.convolution.to_u64() - 1
+    while t > 0 {
+        for c in 0..channels { tail[t * channels + c] = tail[(t - 1) * channels + c] }
+        t -= 1
+    }
+    for c in 0..channels { tail[c] = raw[c] }
+    let alpha = project(m, "$p.ssm_alpha.weight", x, heads)?
+    let beta = project(m, "$p.ssm_beta.weight", x, heads)?
+    let a = weight(m, "$p.ssm_a", [heads])?
+    let dt = weight(m, "$p.ssm_dt.bias", [heads])?
+    let z = project(m, "$p.attn_gate", x, heads * state_dim)?
+    let output: Vec<f32> = []
+    for h in 0..heads {
+        let decay = (a[h] * basalt.kernels.silu(alpha[h] + dt[h])).exp()
+        let strength = 1.0 / (1.0 + (-beta[h]).exp())
+        for j in 0..state_dim {
+            let at = h * state_dim + j
+            let value = mixed[(2 * g.gdn_k_heads).to_u64() * state_dim + at]
+            let prediction: f32 = 0.0
+            for k in 0..state_dim {
+                let key = mixed[(h % g.gdn_k_heads.to_u64()) * state_dim + k]
+                prediction += decay * s.recurrent[li][h * state_dim * state_dim + j * state_dim + k] * key
+            }
+            let residual = strength * (value - prediction)
+            let read: f32 = 0.0
+            for k in 0..state_dim {
+                let key = mixed[(h % g.gdn_k_heads.to_u64()) * state_dim + k]
+                let cell = h * state_dim * state_dim + j * state_dim + k
+                s.recurrent[li][cell] = decay * s.recurrent[li][cell] + residual * key
+                read += s.recurrent[li][cell] * key
+            }
+            output.push(read * basalt.kernels.silu(z[at]))
+        }
+    }
+    let scale = weight(m, "$p.ssm_norm.weight", [state_dim])?
+    let normalized: Vec<f32> = []
+    for h in 0..heads {
+        let part = basalt.kernels.rms_norm(output[h * state_dim..(h + 1) * state_dim], scale, 0.000001)?
+        for v in part { normalized.push(v) }
+    }
+    project(m, "$p.ssm_out", normalized, g.hidden.to_u64())?
+}
+
+/// One token commits only after all layers and the output head have completed.
+pub fn forward(mut m: Model, mut s: Session, token: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = m.geometry.clone()
+    if token < 0 || token.to_u64() >= m.vocab || s.position < 0 || s.position >= g.context {
+        fail basalt.core.EngineError.InvalidConfig { field: "token/position", message: "outside model vocabulary or context" }
+    }
+    let embedding = weight(m, "token_embd.weight", [g.hidden.to_u64(), m.vocab])?
+    let x: Vec<f32> = []
+    let off = token.to_u64() * g.hidden.to_u64()
+    for i in 0..g.hidden.to_u64() { x.push(embedding[off + i]) }
+    for l in 0..g.layers {
+        let input = norm(m, "blk.$l.attn_norm.weight", x)?
+        let position = s.position
+        let mixed = if g.kinds[l.to_u64()] == .Attention { attention(mut s, m, g, l, input.view_of(), position)? } else { gdn(mut s, m, g, l, input.view_of())? }
+        for i in 0..x.len() { x[i] += mixed[i] }
+        let feed = norm(m, "blk.$l.post_attention_norm.weight", x)?
+        let delta = ffn(m, g, l, feed.view_of())?
+        for i in 0..x.len() { x[i] += delta[i] }
+    }
+    let output = norm(m, "output_norm.weight", x)?
+    let logits = project(m, "output.weight", output, m.vocab)?
+    s.history.push(token)
+    s.position += 1
+    logits
+}
