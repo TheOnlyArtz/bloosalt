@@ -6,8 +6,8 @@ pub fn load_request(o: Options) -> basalt.core.LoadRequest {
         paths: [o.model.clone()], diag_dump: "", diag_tier_ram: 0, diag_tier_vram: 0,
         gpus: basalt.core.GpuCards { mode: .One, cards: [], given: [], diag_cut: 0, diag_same: false },
         max_context: o.max_context, sessions: if o.max_running > 0 { o.max_running } else { 1 },
-        vision: false, expert_profile: "", expert_cache: 0, resident_budget: 0,
-        pool_workers: 0, pool_affinity: .All, pool_affinity_given: false,
+        vision: false, expert_profile: "", expert_cache: o.expert_cache, resident_budget: 0,
+        pool_workers: o.pool_workers, pool_affinity: .All, pool_affinity_given: false,
         peer_reserve_mib: 0, prompt_skip: false, vram_reserve_mib: 0, vram_reserve_given: false,
         spec: 0, draft: false, drafter_device: 0, profile_dir: "", draft_experts: 0,
         diag_tier_frozen: false, kv: o.kv.clone(), ple_io: "", rope: basalt.core.RopeFlags {
@@ -59,6 +59,12 @@ pub fn collect(mut engine: basalt.scheduler.Engine, id: u64) -> Vec<i32> fails {
 
 pub fn prompt_ids(file: basalt.artifact.ModelFile, o: Options) -> Vec<i32> needs { std.sys.Fs } fails { basalt.core.EngineError } {
     if o.tokens.len() > 0 { return o.tokens.clone() }
+    if o.tokens_file != "" {
+        let raw = try { std.sys.Fs.read_text(o.tokens_file) } catch {
+            _ => fail basalt.core.EngineError.Io { path: o.tokens_file.clone(), message: "cannot read tokens" }
+        }
+        return parse_token_list(raw)
+    }
     let text = if o.prompt_file != "" {
         try { std.sys.Fs.read_text(o.prompt_file) } catch {
             _ => fail basalt.core.EngineError.Io { path: o.prompt_file.clone(), message: "cannot read prompt" }
@@ -88,10 +94,23 @@ pub fn run_model(move file: basalt.artifact.ModelFile, o: Options) -> u8 needs {
         }
         return 0
     }
-    if o.command == "probe" || o.command == "quality" {
-        fail basalt.core.EngineError.Unsupported { feature: "requested diagnostic requires reference fixtures" }
+    if o.command == "quality" {
+        let ids = prompt_ids(file, o)?
+        let score = score_tokens(move file, load_request(o), ids)?
+        std.sys.Stdio.write_out("{\"tokens\":${score.tokens},\"nll\":${score.nll},\"ppl\":${score.ppl}}\n") catch {
+            _ => fail basalt.core.EngineError.Io { path: "stdout", message: "cannot write quality score" }
+        }
+        return 0
     }
-    let prompt = prompt_ids(file, o)?
+    let prompt = if o.command == "bench" || o.command == "probe" {
+        if o.tokens.len() == 0 && o.tokens_file == "" && o.prompt == "" && o.prompt_file == "" {
+            let fixture = if o.command == "probe" { "data/bench/conv.ids" } else { "data/bench/prose.ids" }
+            let raw = try { std.sys.Fs.read_text(fixture) } catch {
+                _ => fail basalt.core.EngineError.Io { path: fixture, message: "cannot read benchmark fixture" }
+            }
+            parse_token_list(raw)?
+        } else { prompt_ids(file, o)? }
+    } else { prompt_ids(file, o)? }
     if prompt.len() >= o.max_context.to_u64() || o.max_new <= 0 || o.max_new > o.max_context - prompt.len().to_i64() {
         fail basalt.core.EngineError.InvalidConfig { field: "max_new", message: "prompt and output exceed context" }
     }
@@ -101,12 +120,17 @@ pub fn run_model(move file: basalt.artifact.ModelFile, o: Options) -> u8 needs {
     let request = load_request(o)
     let engine = basalt.scheduler.start(move file, move request)?
     if o.stop_eos { engine.eos = o.eos_ids.clone() }
-    let repeats = if o.command == "bench" { o.runs } else { 1 }
+    let repeats = if o.command == "bench" || o.command == "probe" { o.runs } else { 1 }
     for run in 0..repeats {
+        let start_ns = std.sys.Clock.now()
         let id = basalt.scheduler.submit_limited(mut engine, prompt.clone(), sampling(o), o.max_new)?
         let ids = collect(mut engine, id)?
-        if o.command == "bench" {
-            std.sys.Stdio.eprintln("basalt bench run ${run + 1}: ${prompt.len()} prompt tokens, ${ids.len()} generated tokens")
+        let elapsed_ns = std.sys.Clock.now().saturating_sub(start_ns)
+        if o.command == "bench" || o.command == "probe" {
+            let rate = if elapsed_ns == 0 { 0.0 } else { ids.len().to_f64() * 1000000000.0 / elapsed_ns.to_f64() }
+            std.sys.Stdio.write_out("{\"command\":\"${o.command}\",\"run\":${run + 1},\"prompt_tokens\":${prompt.len()},\"generated_tokens\":${ids.len()},\"elapsed_ns\":$elapsed_ns,\"tokens_per_second\":$rate}\n") catch {
+                _ => fail basalt.core.EngineError.Io { path: "stdout", message: "cannot write measurement" }
+            }
         } else if o.token_ids {
             for token in ids {
                 std.sys.Stdio.write_out("$token\n") catch { _ => fail basalt.core.EngineError.Io { path: "stdout", message: "cannot write tokens" } }

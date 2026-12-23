@@ -23,3 +23,8 @@ test "odd video repeats final frame at the temporal tap" {
     assert rows[0] == rows[1]
     assert rows[2] == rows[3]
 }
+
+test "empty video timestamps have no out-of-bounds read" {
+    let none: Vec<u64> = []
+    assert basalt.vision.group_times(none, 24.0).len() == 0
+}

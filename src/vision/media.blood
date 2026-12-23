@@ -7,6 +7,9 @@ pub fn decode_image(data: [u8], max_pixels: u64, background: [u8]) -> Image fail
     if background.len() != 3 || max_pixels == 0 {
         fail basalt.core.EngineError.InvalidConfig { field: "image", message: "invalid pixel cap or background" }
     }
+    if data.len() >= 2 && data[0] == 'P' && data[1] == '5' {
+        return decode_graymap(data, max_pixels)?
+    }
     let caps = image.Caps { max_pixels, max_chunks: 4096 }
     let rgba: Vec<u8> = []
     let _ = image.decode_into(data, caps, mut rgba) catch {
@@ -25,6 +28,34 @@ pub fn decode_image(data: [u8], max_pixels: u64, background: [u8]) -> Image fail
         }
     }
     orient(Image { w, h, rgb }, jpeg_orientation(data))
+}
+
+/// P5 graymap samples are big-endian when maxval exceeds 255, per Netpbm.
+priv fn decode_graymap(data: [u8], max_pixels: u64) -> Image fails { basalt.core.EngineError } {
+    let (w, at_w) = netpbm_number(data, 2)?
+    let (h, at_h) = netpbm_number(data, at_w)?
+    let (maxval, end) = netpbm_number(data, at_h)?
+    if w == 0 || h == 0 || w > max_pixels / h || w > std.u64.MAX / h / 3 ||
+        maxval == 0 || maxval > 65535 || end >= data.len() ||
+        !(data[end] == 10 || data[end] == 13 || data[end] == 32 || data[end] == 9) {
+        fail basalt.core.EngineError.Malformed { area: "image", message: "invalid PGM header" }
+    }
+    let start = if data[end] == 13 && end + 1 < data.len() && data[end + 1] == 10 { end + 2 } else { end + 1 }
+    let stride: u64 = if maxval > 255 { 2 } else { 1 }
+    let pixels = w * h
+    if pixels > (data.len() - start) / stride {
+        fail basalt.core.EngineError.Malformed { area: "image", message: "truncated PGM raster" }
+    }
+    let rgb: Vec<u8> = []
+    for i in 0..pixels {
+        let sample = if stride == 1 { data[start + i].to_u64() } else {
+            data[start + i * 2].to_u64() * 256 + data[start + i * 2 + 1].to_u64()
+        }
+        if sample > maxval { fail basalt.core.EngineError.Malformed { area: "image", message: "PGM sample exceeds maxval" } }
+        let value = ((sample * 255 + maxval / 2) / maxval).to_u8()
+        for _ in 0..3 { rgb.push(value) }
+    }
+    Image { w, h, rgb }
 }
 
 priv fn raster_dimensions(data: [u8]) -> (u64, u64) fails { basalt.core.EngineError } {

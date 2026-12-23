@@ -1,20 +1,21 @@
 namespace basalt.program.cli
 
 pub struct Options {
-    pub command: str, pub model: str, pub tokens: Vec<i32>, pub max_new: i64,
+    pub command: str, pub model: str, pub tokens: Vec<i32>, pub tokens_file: str, pub max_new: i64,
     pub max_context: i64, pub greedy: bool, pub seed: u64,
     pub top_k: i32, pub top_p: f64, pub temperature: f64,
     pub stop_eos: bool, pub eos_ids: Vec<i32>, pub gpu_plan: bool,
     pub gpu: str, pub gpu_mode: str, pub kv: str, pub max_running: i32,
     pub prompt: str, pub prompt_file: str, pub config: str, pub token_ids: bool,
+    pub pool_workers: i32, pub expert_cache: i32, pub gpu_share: str,
     pub min_p: f64, pub repeat_penalty: f64, pub runs: i32, pub kv_pool: bool
 }
 pub fn defaults() -> Options {
-    Options { command: "generate", model: "", tokens: [], max_new: 16, max_context: 8192,
+    Options { command: "generate", model: "", tokens: [], tokens_file: "", max_new: 16, max_context: 8192,
         greedy: true, seed: 0, top_k: 20, top_p: 0.95, temperature: 1.0,
         stop_eos: false, eos_ids: [], gpu_plan: false, gpu: "", gpu_mode: "", kv: "", max_running: 0,
         prompt: "", prompt_file: "", config: "", token_ids: false, min_p: 0.0, repeat_penalty: 1.0,
-        runs: 1, kv_pool: false }
+        runs: 1, kv_pool: false, pool_workers: 0, expert_cache: 0, gpu_share: "" }
 }
 priv fn number(flag: str, raw: str) -> i64 fails { basalt.core.EngineError } {
     try { std.num.parse_i64(raw) } catch {
@@ -45,7 +46,13 @@ pub fn parse_args_with(args: [str], base: Options) -> Options fails { basalt.cor
     while i < args.len {
         let flag = args[i]
         if flag == "--token-ids" { o.token_ids = true; i += 1; continue }
-        if flag == "--kv-pool" { o.kv_pool = true; i += 1; continue }
+        if flag == "--kv-pool" {
+            if i + 1 < args.len && (args[i + 1] == "on" || args[i + 1] == "off") {
+                o.kv_pool = args[i + 1] == "on"
+                i += 2
+            } else { o.kv_pool = true; i += 1 }
+            continue
+        }
         if flag == "--gpu-plan" {
             o.gpu_plan = true
             i += 1
@@ -65,6 +72,21 @@ pub fn parse_args_with(args: [str], base: Options) -> Options fails { basalt.cor
         let raw = args[i + 1]
         match flag {
             "--model" => o.model = raw.clone(),
+            "--tokens-file" => o.tokens_file = raw.clone(),
+            "--gpu-share" => o.gpu_share = raw.clone(),
+            "--pool-workers" => {
+                let n = number(flag, raw)?
+                if n < 0 || n > 2147483647 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "count out of range" } }
+                o.pool_workers = n.to_i32()
+            },
+            "--expert-cache" => {
+                if raw == "auto" { o.expert_cache = -1 }
+                else {
+                    let n = number(flag, raw)?
+                    if n < 0 || n > 2147483647 { fail basalt.core.EngineError.InvalidConfig { field: flag.clone(), message: "count out of range" } }
+                    o.expert_cache = n.to_i32()
+                }
+            },
             "--config" => o.config = raw.clone(),
             "--prompt" => o.prompt = raw.clone(),
             "--prompt-file" => o.prompt_file = raw.clone(),
@@ -123,10 +145,10 @@ pub fn parse_args_with(args: [str], base: Options) -> Options fails { basalt.cor
     if o.command != "generate" && o.command != "bench" && o.command != "probe" && o.command != "quality" && o.command != "serve" {
         fail basalt.core.EngineError.InvalidConfig { field: "command", message: "unknown command" }
     }
-    if o.prompt != "" && o.prompt_file != "" || o.tokens.len() > 0 && (o.prompt != "" || o.prompt_file != "") {
+    if (if o.prompt != "" { 1 } else { 0 }) + (if o.prompt_file != "" { 1 } else { 0 }) + (if o.tokens.len() > 0 { 1 } else { 0 }) + (if o.tokens_file != "" { 1 } else { 0 }) > 1 {
         fail basalt.core.EngineError.InvalidConfig { field: "prompt", message: "select exactly one input source" }
     }
-    if o.gpu != "" && o.gpu != "cpu" || o.gpu_mode != "" && o.gpu_mode != "one" {
+    if o.gpu != "" && o.gpu != "cpu" || o.gpu_mode != "" && o.gpu_mode != "one" || o.gpu_share != "" {
         fail basalt.core.EngineError.Unsupported { feature: "GPU backend is unavailable; select --gpu cpu" }
     }
     if o.max_new < 0 || o.max_context <= 0 || o.top_k < 0 || o.max_running < 0 {
@@ -182,6 +204,9 @@ pub fn run_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         let text = std.sys.Fs.read_text(config_path) catch { _ => return 2 }
         let cfg = basalt.serve.parse_config(text) catch { _ => return 2 }
         if cfg.models.len() > 0 { options.model = cfg.models[0].path.clone() }
+    }
+    if options.gpu_plan {
+        return emit("{\"mode\":\"cpu\",\"cards\":[],\"provider\":\"software\"}\n")
     }
     if options.model.len() == 0 {
         std.sys.Stdio.eprintln("basalt ${options.command}: --model FILE.basalt is required")

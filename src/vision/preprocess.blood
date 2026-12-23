@@ -84,7 +84,8 @@ priv fn round_even(x: f64) -> u64 {
 }
 
 pub fn fit_size(w: u64, h: u64, g: Geometry) -> Size {
-    if w == 0 || h == 0 || g.patch == 0 || g.merge == 0 || g.max_tokens == 0 { return Size { w: 0, h: 0 } }
+    if w == 0 || h == 0 || g.patch == 0 || g.merge == 0 || g.max_tokens == 0 ||
+        g.patch > std.u64.MAX / g.merge { return Size { w: 0, h: 0 } }
     let f = g.patch * g.merge
     let min_area = g.min_tokens.to_f64() * f.to_f64() * f.to_f64()
     let max_area = g.max_tokens.to_f64() * f.to_f64() * f.to_f64()
@@ -119,8 +120,9 @@ pub fn fit_size(w: u64, h: u64, g: Geometry) -> Size {
 }
 
 pub fn padded_canvas(w: u64, h: u64, g: Geometry) -> Size {
+    if g.patch == 0 || g.merge == 0 || g.patch > std.u64.MAX / g.merge { return Size { w: 0, h: 0 } }
     let f = g.patch * g.merge
-    if f == 0 { return Size { w: 0, h: 0 } }
+    if w > std.u64.MAX - f + 1 || h > std.u64.MAX - f + 1 { return Size { w: 0, h: 0 } }
     Size { w: ((w + f - 1) / f) * f, h: ((h + f - 1) / f) * f }
 }
 
@@ -172,6 +174,7 @@ priv fn resample_axis(input: [u8], iw: u64, ih: u64, out: u64, horizontal: bool)
                     let q = if v < 0.0 { (v * 4194304.0 - 0.5).to_i64() } else { (v * 4194304.0 + 0.5).to_i64() }
                     acc += input[(sy * iw + sx) * 3 + c].to_i64() * q
                 }
+                // 22 fractional bits; adding half an LSB before shifting rounds to nearest.
                 let value = acc >> 22
                 dst.push(std.num.max<i64>(0, std.num.min<i64>(255, value)).to_u8())
             }
@@ -194,7 +197,9 @@ pub fn patchify(planar: [f32], canvas: Size, g: Geometry) -> Vec<f32> {
     let out: Vec<f32> = []
     let p = g.patch
     let m = g.merge
-    if p == 0 || m == 0 || canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 || planar.len() != canvas.w * canvas.h * 3 { return out }
+    if p == 0 || m == 0 || p > std.u64.MAX / m || canvas.w == 0 || canvas.h == 0 ||
+        canvas.w > std.u64.MAX / canvas.h / 3 || canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 ||
+        planar.len() != canvas.w * canvas.h * 3 { return out }
     for yb in 0..canvas.h / p / m {
         for xb in 0..canvas.w / p / m {
             for dy in 0..m {

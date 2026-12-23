@@ -1,0 +1,40 @@
+namespace basalt.program.cli
+
+pub struct QualityScore { pub tokens: u64, pub nll: f64, pub ppl: f64 }
+
+/// Teacher-forced log likelihood: a row after token i predicts token i+1.
+/// No sampled tokens are fed back into the model.
+pub fn score_tokens(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest, ids: [i32]) -> QualityScore fails { basalt.core.EngineError } {
+    if ids.len() < 2 || ids.len() > req.max_context.to_u64() || ids.len() > 2147483647 {
+        fail basalt.core.EngineError.InvalidConfig { field: "quality", message: "need 2 or more tokens within context" }
+    }
+    let model = basalt.model.load(move file, req)?
+    let session = basalt.model.make_session(model, 0, req)?
+    let first = basalt.core.PrefillRequest {
+        tokens: [ids[0]], pos: 0, rows_after: 1, total_tokens: ids.len().to_i32(),
+        more: ids.len() > 1, chunk_rows: 1, beside: false, between: false,
+        others: false, next_tokens: []
+    }
+    let row = basalt.model.prefill_chunk(mut model, mut session, move first)?
+    if row.status != .Ok {
+        fail basalt.core.EngineError.Refused { message: row.message }
+    }
+    let nll = token_nll(row.logits.view_of(), ids[1])?
+    for i in 1..ids.len() - 1 {
+        let history: Vec<i32> = []
+        for j in 0..i + 1 { history.push(ids[j]) }
+        let request = basalt.core.DecodeRequest {
+            tokens: [ids[i]], pos: i.to_i64(), want_next_token: false,
+            want_row_tokens: false, want_logits: true, sampling: .None,
+            history: move history, history_len: (i + 1).to_i32(),
+            drawn_drafts: false, want_tree_accepted: false
+        }
+        let result = basalt.model.decode_window(mut model, mut session, move request)?
+        if result.status != .Ok {
+            fail basalt.core.EngineError.Refused { message: result.message }
+        }
+        nll += token_nll(result.logits.view_of(), ids[i + 1])?
+    }
+    let count = ids.len() - 1
+    QualityScore { tokens: count, nll, ppl: perplexity(nll, count)? }
+}

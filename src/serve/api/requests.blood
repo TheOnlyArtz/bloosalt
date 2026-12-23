@@ -82,3 +82,57 @@ pub fn completion(id: u64, model: str, tokens: Vec<i32>, prompt_count: u64, reas
     w.end_object()
     w.finish()
 }
+
+/// Normalize text requests using the exact tokenizer and model chat template.
+/// Media and constrained decoding are rejected before any scheduler state changes.
+pub fn parse_request(v: std.json.Value, context: i64, route: u64, tokenizer: Option<basalt.tokenizer.Tokenizer>, family: basalt.dialects.Family) -> Generation fails { ApiError } {
+    if !v.is_object() { fail ApiError { status: 400, message: "expected JSON object" } }
+    for name in ["tools", "tool_choice", "response_format", "grammar", "logprobs", "top_logprobs", "stop", "images", "video", "documents"] {
+        if member(v, name) is .Some(_) { fail ApiError { status: 400, message: "$name is not supported by this model endpoint" } }
+    }
+    if member(v, "prompt_tokens") is .Some(_) {
+        if route != 7 { fail ApiError { status: 400, message: "prompt_tokens is only supported by /v1/completions" } }
+        return parse_generation(v, context)
+    }
+    let t = tokenizer ?? fail ApiError { status: 503, message: "model tokenizer is not configured" }
+    let tokens: Vec<i32> = []
+    if route == 7 {
+        let prompt = member(v, "prompt") ?? fail ApiError { status: 400, message: "prompt is required" }
+        let text = prompt.as_str() ?? fail ApiError { status: 422, message: "prompt must be text" }
+        tokens = try basalt.tokenizer.encode(t, text) catch { _ => fail ApiError { status: 422, message: "prompt cannot be tokenized" } }
+    } else {
+        let entries = match route {
+            8 | 9 => member(v, "messages") ?? fail ApiError { status: 400, message: "messages are required" },
+            _ => member(v, "input") ?? fail ApiError { status: 400, message: "input is required" },
+        }
+        let messages: Vec<basalt.dialects.Message> = []
+        if route == 10 && entries.is_string() {
+            messages.push(basalt.dialects.Message { role: "user", content: entries.as_str() ?? "", recipient: .None })
+        } else {
+            if !entries.is_array() || entries.len() == 0 { fail ApiError { status: 422, message: "messages must be a nonempty array" } }
+            for i in 0..entries.len() {
+                let entry = entries.at_view(i) ?? fail ApiError { status: 422, message: "invalid message" }
+                if !entry.is_object() { fail ApiError { status: 422, message: "message must be an object" } }
+                let role = (member(entry, "role") ?? fail ApiError { status: 422, message: "role required" }).as_str() ?? fail ApiError { status: 422, message: "role must be text" }
+                if role != "user" && role != "assistant" && role != "system" && role != "developer" { fail ApiError { status: 422, message: "unsupported role" } }
+                let content = member(entry, "content") ?? fail ApiError { status: 422, message: "content required" }
+                let text = content.as_str() ?? fail ApiError { status: 400, message: "multimodal content parts are not supported by this endpoint" }
+                messages.push(basalt.dialects.Message { role, content: text, recipient: .None })
+            }
+        }
+        tokens = try basalt.tokenizer.encode_segments(t, basalt.dialects.render(family, messages, false)) catch { _ => fail ApiError { status: 422, message: "messages cannot be tokenized" } }
+    }
+    if tokens.len() == 0 || tokens.len() >= context.to_u64() { fail ApiError { status: 422, message: "prompt exceeds context" } }
+    let maximum = match member(v, if route == 10 { "max_output_tokens" } else { "max_tokens" }) {
+        .Some(n) => n.as_i64() ?? fail ApiError { status: 422, message: "max_tokens must be an integer" },
+        .None => context - tokens.len().to_i64(),
+    }
+    if maximum <= 0 || maximum > context - tokens.len().to_i64() { fail ApiError { status: 422, message: "max_tokens exceeds available context" } }
+    let stream = match member(v, "stream") { .None => false, .Some(b) => b.as_bool() ?? fail ApiError { status: 422, message: "stream must be a boolean" } }
+    let temperature = match member(v, "temperature") { .None => 1.0, .Some(n) => (n.as_f64() ?? fail ApiError { status: 422, message: "temperature must be numeric" }).to_f32() }
+    let top_p = match member(v, "top_p") { .None => 1.0, .Some(n) => (n.as_f64() ?? fail ApiError { status: 422, message: "top_p must be numeric" }).to_f32() }
+    if temperature < 0.0 || temperature > 2.0 || top_p <= 0.0 || top_p > 1.0 { fail ApiError { status: 422, message: "invalid sampling range" } }
+    let model = match member(v, "model") { .None => "basalt", .Some(n) => n.as_str() ?? fail ApiError { status: 422, message: "model must be a string" } }
+    let seed = match member(v, "seed") { .None => 0, .Some(n) => n.as_u64() ?? fail ApiError { status: 422, message: "seed must be nonnegative" } }
+    Generation { tokens, maximum, stream, usage: false, model, sampling: basalt.core.SamplingParams { temperature, top_k: 0, top_p, min_p: 0.0, seed, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0 } }
+}

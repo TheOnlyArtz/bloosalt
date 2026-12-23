@@ -3,6 +3,8 @@ namespace basalt.http
 pub struct ServerState {
     pub engine: basalt.scheduler.Engine,
     pub config: basalt.serve.ServerConfig,
+    pub tokenizer: Option<basalt.tokenizer.Tokenizer>,
+    pub family: basalt.dialects.Family,
     pub completed: u64,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
@@ -37,8 +39,8 @@ priv fn engine_error(e: basalt.core.EngineError) -> http.Response {
 
 /// The lock spans a bounded generation. No request may interleave a tick with
 /// another request's event drain: events are owned by the submitting request.
-priv fn generate(mut state: ServerState, body: std.json.Value) -> http.Response {
-    let parsed = try basalt.serve.api.parse_generation(body, state.engine.context)
+priv fn generate(mut state: ServerState, body: std.json.Value, route: u64) -> http.Response {
+    let parsed = try basalt.serve.api.parse_request(body, state.engine.context, route, state.tokenizer, state.family)
     let g = match parsed { .Ok(value) => value, .Err(e) => return bad(e.status, e.message) }
     let prompt_count = g.tokens.len()
     let id = match try basalt.scheduler.submit_limited(mut state.engine, g.tokens, g.sampling, g.maximum) {
@@ -68,12 +70,18 @@ priv fn generate(mut state: ServerState, body: std.json.Value) -> http.Response 
     state.completed += 1
     state.prompt_tokens += prompt_count
     state.generated_tokens += tokens.len()
-    let payload = basalt.serve.api.completion(id, g.model, tokens, prompt_count, reason)
+    let text = match state.tokenizer {
+        .Some(t) => match try basalt.tokenizer.decode(t, tokens) { .Ok(s) => s, .Err(e) => return engine_error(e) },
+        .None => "",
+    }
+    let payload = if state.tokenizer is .Some(_) { basalt.serve.api.rendered(route, id, g.model, text, prompt_count, tokens.len(), reason) }
+        else { basalt.serve.api.completion(id, g.model, tokens, prompt_count, reason) }
     if g.stream {
         // The buffered App transport sends frames as one finite event-stream body.
         // Disconnect during a tick closes the response, but cannot preempt a CPU kernel.
-        let framed = basalt.serve.sse_data(payload)
-        framed.push(basalt.serve.sse_done())
+        let framed = if state.tokenizer is .Some(_) { basalt.serve.api.stream_result(route, id, g.model, text, prompt_count, tokens.len(), reason, g.usage) }
+            else { basalt.serve.sse_data(payload) }
+        if state.tokenizer is .None { framed.push(basalt.serve.sse_done()) }
         http.Response { status: 200, content_type: "text/event-stream", headers: "Cache-Control: no-cache\r\n", body: .Text(framed) }
     } else { json(200, payload) }
 }
@@ -118,13 +126,12 @@ priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App
             4 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"capacity\":${st.engine.slots.capacity},\"requests\":${st.engine.slots.requests.len()}}") }),
             5 => std.sync.Shared.with_mutex(state, { st => http.Response.text(200, "basalt_requests_total ${st.completed}\nbasalt_generated_tokens_total ${st.generated_tokens}\n") }),
             6 => http.Response.text(200, "Basalt inference server. GET /v1/status for availability.\n"),
-            7 => {
+            7 | 8 | 9 | 10 => {
                 if req.body_bytes().len() == 0 { return bad(400, "empty request") }
                 let text = std.bytes.to_str(req.body_bytes()) ?? return bad(400, "body must be UTF-8")
                 let body = std.json.Value.parse(text) ?? return bad(400, "body must be JSON")
-                std.sync.Shared.with_mutex(state, { mut st => generate(mut st, body) })
+                std.sync.Shared.with_mutex(state, { mut st => generate(mut st, body, req.route_id()) })
             },
-            8 | 9 | 10 => bad(501, "chat, messages and responses require a loaded tokenizer and dialect formatter"),
             11 => bad(501, "VRAM telemetry unavailable for CPU backend"),
             12 => std.sync.Shared.with_mutex(state, { st => json(200, "{\"requests\":${st.completed},\"prompt_tokens\":${st.prompt_tokens},\"completion_tokens\":${st.generated_tokens}}") }),
             13 => json(200, "{\"input\":0,\"output\":0}"),
@@ -134,12 +141,20 @@ priv layer Server(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App
     }
 }
 
+/// Load the model and its tokenizer from the same artifact before starting the listener.
+/// This is the default text-capable entry for embedding the HTTP server.
+pub fn serve_model(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest, cfg: basalt.serve.ServerConfig, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+    let tokenizer = basalt.tokenizer.load(file, basalt.core.TokenizerSpec { vocab_key: "", chat_format: "" })?
+    let engine = basalt.scheduler.start(file, req)?
+    serve_with_tokenizer(mut engine, cfg, .Some(tokenizer), family)?
+}
+
 /// Serve only explicit loopback addresses; non-loopback binding needs an
 /// authenticated deployment and a separately configured listener.
 pub fn serve(mut engine: basalt.scheduler.Engine, addr: str) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
     let cfg = basalt.serve.ServerConfig.defaults()
     if addr != "127.0.0.1:8095" {
-        fail basalt.core.EngineError.InvalidConfig { field: "addr", message: "use serve_config to select a loopback port" }
+        fail basalt.core.EngineError.InvalidConfig { field: "addr", message: "use serve_config for a custom host or port" }
     }
     serve_config(mut engine, cfg)?
 }
@@ -149,7 +164,13 @@ pub fn serve_config(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.Serve
         fail basalt.core.EngineError.InvalidConfig { field: "host", message: "only loopback is supported by this listener" }
     }
     if cfg.port == 0 || cfg.max_payload_bytes == 0 { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "port and body limit must be positive" } }
-    let state = std.sync.Shared.new_mutex(ServerState { engine: move engine, config: cfg, completed: 0, prompt_tokens: 0, generated_tokens: 0 })
+    serve_with_tokenizer(mut engine, cfg, .None, .Qwen)?
+}
+
+/// Install a tokenizer loaded from the same artifact before admitting text requests.
+pub fn serve_with_tokenizer(mut engine: basalt.scheduler.Engine, cfg: basalt.serve.ServerConfig, tokenizer: Option<basalt.tokenizer.Tokenizer>, family: basalt.dialects.Family) needs { std.sys.Net, std.sys.Clock, std.sys.Scheduler, std.sys.Random } fails { basalt.core.EngineError } {
+    if cfg.port == 0 || cfg.max_payload_bytes == 0 { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "port and body limit must be positive" } }
+    let state = std.sync.Shared.new_mutex(ServerState { engine: move engine, config: cfg, tokenizer, family, completed: 0, prompt_tokens: 0, generated_tokens: 0 })
     provide { Server(state) } {
         match try http.serve(cfg.port) {
             .Ok(_) => (),

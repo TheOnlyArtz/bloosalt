@@ -1,0 +1,26 @@
+namespace basalt.serve.api
+
+test "chat response contains decoded text and exact token usage" {
+    let value = std.json.Value.parse(rendered(8, 7, "qwen", "Hello, world!", 4, 3, "length"))?
+    assert value.get_view("object") is .Some(v) && v.as_str() == .Some("chat.completion")
+    assert value.get_view("usage") is .Some(u) && u.get_view("total_tokens") is .Some(t) && t.as_u64() == .Some(7)
+    assert value.get_view("choices") is .Some(c) && c.at_view(0) is .Some(choice) && choice.get_view("finish_reason") is .Some(r) && r.as_str() == .Some("length")
+}
+
+test "Anthropic message uses max_tokens stop reason" {
+    let value = std.json.Value.parse(rendered(9, 2, "model", "answer", 2, 5, "length"))?
+    assert value.get_view("stop_reason") is .Some(reason) && reason.as_str() == .Some("max_tokens")
+    assert value.get_view("usage") is .Some(u) && u.get_view("output_tokens") is .Some(n) && n.as_u64() == .Some(5)
+}
+
+test "chat streaming frames include done marker and escaped content" {
+    let framed = stream_result(8, 4, "model", "a\\\"b", 3, 2, "stop", true)
+    assert (try { std.text.find(framed, "data: [DONE]\n\n") } catch { _ => framed.len() }) < framed.len()
+    assert (try { std.text.find(framed, "chat.completion.chunk") } catch { _ => framed.len() }) < framed.len()
+}
+
+test "malformed text request is rejected before scheduler submission" {
+    let request = std.json.Value.parse("{\"prompt\":7}")?
+    let result = try parse_request(request, 64, 7, .None, .Qwen)
+    assert result is .Err(_)
+}

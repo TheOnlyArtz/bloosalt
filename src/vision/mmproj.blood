@@ -1,0 +1,82 @@
+namespace basalt.vision
+
+/// Load the CPU tower from the validated GGUF tensor directory. The caller supplies the
+/// merged grid so a learned position table can be checked before allocating activations.
+/// GGML's first dimension is the contiguous input dimension of each linear weight.
+pub fn load_tower(file: basalt.artifact.ModelFile, nx: u64, ny: u64) -> Tower fails { basalt.core.EngineError } {
+    let patch = projector_dimension(file, "clip.vision.patch_size")?
+    let hidden = projector_dimension(file, "clip.vision.embedding_length")?
+    let feed = projector_dimension(file, "clip.vision.feed_forward_length")?
+    let heads = projector_dimension(file, "clip.vision.attention.head_count")?
+    let project = projector_dimension(file, "clip.vision.projection_dim")?
+    let layers = projector_dimension(file, "clip.vision.block_count")?
+    let merge = basalt.artifact.metadata_i64(file, "clip.vision.spatial_merge_size") ?? 2
+    if merge <= 0 || merge > 16 || patch > 64 || hidden > 8192 || feed > 32768 || layers > 256 ||
+        nx == 0 || ny == 0 || nx > std.u64.MAX / ny ||
+        merge.to_u64() > std.u64.MAX / merge.to_u64() ||
+        nx * ny > std.u64.MAX / merge.to_u64() / merge.to_u64() {
+        fail basalt.core.EngineError.Malformed { area: "mmproj", message: "invalid projector grid" }
+    }
+    let m = merge.to_u64()
+    let input = patch * patch * 3
+    let rows = nx * ny * m * m
+    if rows > 65536 || hidden * input > 100000000 || feed * hidden > 100000000 ||
+        project * hidden * m * m > 100000000 || hidden * m * m * hidden * m * m > 100000000 {
+        fail basalt.core.EngineError.Refused { message: "projector allocation budget exceeded" }
+    }
+    let patch_weight = projector_tensor(file, "v.patch_embd.weight", hidden * input)?
+    let patch_bias = projector_tensor(file, "v.patch_embd.bias", hidden)?
+    let positions = projector_tensor(file, "v.position_embd.weight", rows * hidden)?
+    let post_weight = projector_tensor(file, "v.post_ln.weight", hidden)?
+    let post_bias = projector_tensor(file, "v.post_ln.bias", hidden)?
+    let merger = projector_tensor(file, "mm.0.weight", hidden * m * m * hidden * m * m)?
+    let merger_bias = projector_tensor(file, "mm.0.bias", hidden * m * m)?
+    let projector = projector_tensor(file, "mm.2.weight", project * hidden * m * m)?
+    let projector_bias = projector_tensor(file, "mm.2.bias", project)?
+    let blocks: Vec<VisionBlock> = []
+    for layer in 0..layers {
+        let prefix = "v.blk.${layer}."
+        blocks.push(VisionBlock {
+            norm1: projector_tensor(file, "${prefix}ln1.weight", hidden)?,
+            norm1_bias: projector_tensor(file, "${prefix}ln1.bias", hidden)?,
+            qkv: projector_tensor(file, "${prefix}attn_qkv.weight", 3 * hidden * hidden)?,
+            qkv_bias: projector_tensor(file, "${prefix}attn_qkv.bias", 3 * hidden)?,
+            output: projector_tensor(file, "${prefix}attn_out.weight", hidden * hidden)?,
+            output_bias: projector_tensor(file, "${prefix}attn_out.bias", hidden)?,
+            norm2: projector_tensor(file, "${prefix}ln2.weight", hidden)?,
+            norm2_bias: projector_tensor(file, "${prefix}ln2.bias", hidden)?,
+            up: projector_tensor(file, "${prefix}ffn_up.weight", feed * hidden)?,
+            up_bias: projector_tensor(file, "${prefix}ffn_up.bias", feed)?,
+            down: projector_tensor(file, "${prefix}ffn_down.weight", hidden * feed)?,
+            down_bias: projector_tensor(file, "${prefix}ffn_down.bias", hidden)?
+        })
+    }
+    Tower { hidden, input, heads, feed, project, merge: m, patch_weight, patch_bias,
+        positions, blocks, post_weight, post_bias, merger, merger_bias, projector, projector_bias }
+}
+
+priv fn projector_dimension(file: basalt.artifact.ModelFile, key: str) -> u64 fails { basalt.core.EngineError } {
+    let value = basalt.artifact.metadata_i64(file, key) ??
+        fail basalt.core.EngineError.Malformed { area: "mmproj", message: "missing projector dimension" }
+    if value <= 0 || value > 8192 {
+        fail basalt.core.EngineError.Malformed { area: "mmproj", message: "projector dimension out of range" }
+    }
+    value.to_u64()
+}
+
+priv fn projector_tensor(file: basalt.artifact.ModelFile, name: str, count: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    let tensor = basalt.artifact.tensor(file, name)?
+    let raw = basalt.artifact.bytes(file, tensor)?
+    let values = basalt.kernels.dequantize(tensor.dtype, raw)?
+    if values.len() != count {
+        fail basalt.core.EngineError.Malformed { area: "mmproj", message: "projector tensor shape mismatch" }
+    }
+    values
+}
+
+/// Load, preprocess and run the image tower without changing a model session on failure.
+pub fn encode_from_file(file: basalt.artifact.ModelFile, data: [u8], family: VisionFamily, max_pixels: u64) -> Encoded fails { basalt.core.EngineError } {
+    let prepared = prepare_image(data, family, max_pixels)?
+    let tower = load_tower(file, prepared.nx, prepared.ny)?
+    encode(tower, prepared.patches, prepared.nx, prepared.ny)?
+}

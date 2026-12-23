@@ -10,12 +10,22 @@ test "command flags override defaults and reject conflicting input" {
     assert (try { parse_args(["basalt", "generate", "--gpu", "0"]) }).is_err()
 }
 
+test "token file and pool choices validate conflicting sources" {
+    let o = parse_args(["basalt", "generate", "--tokens-file", "fixture.ids", "--kv-pool", "off", "--pool-workers", "4", "--expert-cache", "auto"])?
+    assert !o.kv_pool && o.tokens_file == "fixture.ids"
+    assert o.pool_workers == 4 && o.expert_cache == -1
+    assert (try { parse_args(["basalt", "--tokens-file", "a.ids", "--tokens", "1"]) }).is_err()
+    assert (try { parse_args(["basalt", "--pool-workers", "-1"]) }).is_err()
+}
+
 test "config version and engine values are validated" {
     let o = config_defaults("{\"version\":2,\"model\":{\"path\":\"a.gguf\"},\"engine\":{\"max-context\":512,\"max-running\":2,\"kv-pool\":true}}")?
     assert o.model == "a.gguf"
     assert o.max_context == 512 && o.max_running == 2 && o.kv_pool
     assert (try { config_defaults("{\"version\":1}") }).is_err()
     assert (try { config_defaults("{\"version\":2,\"rogue\":5}") }).is_err()
+    assert (try { config_defaults("{\"version\":2,\"engine\":{\"max-contex\":512}}") }).is_err()
+    assert (try { config_defaults("{\"version\":2,\"engine\":{\"max-context\":0}}") }).is_err()
 }
 
 test "CPU load request preserves explicit context and KV pool" {

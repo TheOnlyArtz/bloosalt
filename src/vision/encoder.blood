@@ -16,6 +16,8 @@ pub struct Tower {
     pub blocks: Vec<VisionBlock>,
     pub post_weight: Vec<f32>,
     pub post_bias: Vec<f32>,
+    pub merger: Vec<f32>,
+    pub merger_bias: Vec<f32>,
     pub projector: Vec<f32>,
     pub projector_bias: Vec<f32>,
 }
@@ -112,6 +114,8 @@ pub fn encode(tower: Tower, patches: [f32], nx: u64, ny: u64) -> Encoded fails {
     if patches.len() != rows * tower.input || tower.patch_weight.len() != h * tower.input ||
         tower.patch_bias.len() != h || tower.positions.len() != rows * h ||
         tower.post_weight.len() != h || tower.post_bias.len() != h ||
+        (tower.merger.len() != 0 && tower.merger.len() != m * m * h * m * m * h) ||
+        (tower.merger.len() != 0 && tower.merger_bias.len() != m * m * h) ||
         tower.projector.len() != tower.project * m * m * h || tower.projector_bias.len() != tower.project {
         fail malformed()
     }
@@ -140,6 +144,14 @@ pub fn encode(tower: Tower, patches: [f32], nx: u64, ny: u64) -> Encoded fails {
         for i in 0..x.len() { x[i] += down[i] }
     }
     let normalized = layer_norm(x, tower.post_weight, tower.post_bias, rows, h)
-    let values = linear(normalized, tower.projector, tower.projector_bias, cells, m * m * h, tower.project)
+    let merged = if tower.merger.len() == 0 { normalized } else {
+        let merged = linear(normalized, tower.merger, tower.merger_bias, cells, m * m * h, m * m * h)
+        for i in 0..merged.len() {
+            let v = merged[i]
+            merged[i] = 0.5 * v * (1.0 + std.f32.tanh(0.79788456 * (v + 0.044715 * v * v * v)))
+        }
+        merged
+    }
+    let values = linear(merged, tower.projector, tower.projector_bias, cells, m * m * h, tower.project)
     Encoded { values, rows: cells, nx, ny }
 }

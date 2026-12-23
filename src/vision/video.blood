@@ -33,6 +33,7 @@ pub fn sample_indices(total: u64, src_fps: f64, opts: VideoOptions) -> Vec<u64> 
 
 pub fn group_times(indices: [u64], src_fps: f64) -> Vec<f64> {
     let times: Vec<f64> = []
+    if indices.len() == 0 { return times }
     let rate = if src_fps > 0.0 { src_fps } else { 24.0 }
     for i in 0..(indices.len() + 1) / 2 {
         let a = indices[2 * i].to_f64() / rate
@@ -87,7 +88,10 @@ pub fn patchify_video(frames: [u8], n: u64, canvas: Size, g: Geometry) -> Vec<f3
     let out: Vec<f32> = []
     let p = g.patch
     let m = g.merge
-    if n == 0 || p == 0 || m == 0 || canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 || frames.len() != n * canvas.w * canvas.h * 3 { return out }
+    if n == 0 || p == 0 || m == 0 || p > std.u64.MAX / m || canvas.w == 0 || canvas.h == 0 ||
+        canvas.w > std.u64.MAX / canvas.h / 3 || n > std.u64.MAX / (canvas.w * canvas.h * 3) ||
+        canvas.w % (p * m) != 0 || canvas.h % (p * m) != 0 ||
+        frames.len() != n * canvas.w * canvas.h * 3 { return out }
     let frame_size = canvas.w * canvas.h * 3
     for group in 0..(n + 1) / 2 {
         for yb in 0..canvas.h / (p * m) {

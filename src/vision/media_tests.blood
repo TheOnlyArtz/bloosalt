@@ -27,3 +27,22 @@ test "corrupt compressed media is rejected before returning an image" {
     let background: Vec<u8> = [255, 255, 255]
     assert (try basalt.vision.decode_image(data, 16, background)).is_err()
 }
+
+test "P5 graymap scales samples and expands to RGB" {
+    let data: Vec<u8> = [80, 53, 10, 50, 32, 49, 10, 49, 53, 10, 0, 15]
+    let background: Vec<u8> = [255, 255, 255]
+    let result = try basalt.vision.decode_image(data, 16, background)
+    assert result is .Ok(_)
+    if result is .Ok(img) {
+        assert img.w == 2
+        assert img.rgb.len() == 6
+        assert img.rgb[0] == 0
+        assert img.rgb[3] == 255
+        assert img.rgb[4] == 255
+    }
+}
+
+test "truncated 16-bit PGM is rejected" {
+    let data: Vec<u8> = [80, 53, 10, 49, 32, 49, 10, 54, 53, 53, 51, 53, 10, 255]
+    assert (try basalt.vision.decode_image(data, 4, [255, 255, 255])).is_err()
+}

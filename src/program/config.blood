@@ -15,12 +15,18 @@ pub fn config_defaults(text: str) -> Options fails { basalt.core.EngineError } {
         let field = try { cursor.next_field()? } catch { _ => fail basalt.core.EngineError.InvalidConfig { field: "config", message: "invalid object" } }
         let .Some(entry) = field else { break }
         let key = std.text.from_utf8_lossy(entry.key_raw)
-        if key != "version" && key != "model" && key != "engine" && key != "server" {
+        if key != "version" && key != "model" && key != "engine" && key != "server" && key != "models" {
             fail basalt.core.EngineError.InvalidConfig { field: key, message: "unknown config key" }
         }
     }
     if root.get_view("model") is .Some(model) {
         if !model.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "model", message: "expected object" } }
+        let .Object { keys, .. } = model.clone() else { fail basalt.core.EngineError.InvalidConfig { field: "model", message: "expected object" } }
+        for key in keys {
+            if key != "path" && key != "model" {
+                fail basalt.core.EngineError.InvalidConfig { field: "model.$key", message: "unknown config key" }
+            }
+        }
         if model.get_view("path") is .Some(path) {
             o.model = path.as_str() ?? fail basalt.core.EngineError.InvalidConfig { field: "model.path", message: "expected string" }
         }
@@ -30,6 +36,12 @@ pub fn config_defaults(text: str) -> Options fails { basalt.core.EngineError } {
     }
     if root.get_view("engine") is .Some(engine) {
         if !engine.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "engine", message: "expected object" } }
+        let .Object { keys, .. } = engine.clone() else { fail basalt.core.EngineError.InvalidConfig { field: "engine", message: "expected object" } }
+        for key in keys {
+            if key != "max-context" && key != "max-running" && key != "kv-pool" {
+                fail basalt.core.EngineError.InvalidConfig { field: "engine.$key", message: "unknown config key" }
+            }
+        }
         if engine.get_view("max-context") is .Some(v) {
             o.max_context = v.as_i64() ?? fail basalt.core.EngineError.InvalidConfig { field: "engine.max-context", message: "expected integer" }
         }
@@ -42,5 +54,23 @@ pub fn config_defaults(text: str) -> Options fails { basalt.core.EngineError } {
             o.kv_pool = v.as_bool() ?? fail basalt.core.EngineError.InvalidConfig { field: "engine.kv-pool", message: "expected boolean" }
         }
     }
+    if root.get_view("server") is .Some(server) {
+        if !server.is_object() { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "expected object" } }
+        let .Object { keys, .. } = server.clone() else { fail basalt.core.EngineError.InvalidConfig { field: "server", message: "expected object" } }
+        for key in keys {
+            if key != "host" && key != "port" && key != "api-key" && key != "max-payload-bytes" {
+                fail basalt.core.EngineError.InvalidConfig { field: "server.$key", message: "unknown config key" }
+            }
+        }
+        basalt.serve.parse_config(text) catch {
+            _ => fail basalt.core.EngineError.InvalidConfig { field: "server", message: "invalid server settings" }
+        }
+    }
+    if root.get_view("models") is .Some(_) {
+        basalt.serve.parse_config(text) catch {
+            _ => fail basalt.core.EngineError.InvalidConfig { field: "models", message: "invalid server models" }
+        }
+    }
+    if o.max_context <= 0 { fail basalt.core.EngineError.InvalidConfig { field: "engine.max-context", message: "must be positive" } }
     o
 }

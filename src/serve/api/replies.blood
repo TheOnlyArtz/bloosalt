@@ -1,0 +1,124 @@
+namespace basalt.serve.api
+
+/// Decode through the pack tokenizer, never convert token IDs into characters.
+pub fn rendered(route: u64, id: u64, model: str, text: str, prompt: u64, output: u64, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "cmpl-$id")
+    if route == 9 {
+        w.field_str("type", "message")
+        w.field_str("role", "assistant")
+        w.field_str("model", model)
+        w.key("content")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", text)
+        w.end_object()
+        w.end_array()
+        w.field_str("stop_reason", basalt.serve.stop_reason(reason, false, false))
+        w.key("usage")
+        w.begin_object()
+        w.field_u64("input_tokens", prompt)
+        w.field_u64("output_tokens", output)
+        w.end_object()
+    } else if route == 10 {
+        w.field_str("object", "response")
+        w.field_str("status", "completed")
+        w.field_str("model", model)
+        w.key("output")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "message")
+        w.field_str("role", "assistant")
+        w.key("content")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "output_text")
+        w.field_str("text", text)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("usage")
+        w.begin_object()
+        w.field_u64("input_tokens", prompt)
+        w.field_u64("output_tokens", output)
+        w.field_u64("total_tokens", prompt + output)
+        w.end_object()
+    } else {
+        w.field_str("object", if route == 8 { "chat.completion" } else { "text_completion" })
+        w.field_str("model", model)
+        w.key("choices")
+        w.begin_array()
+        w.begin_object()
+        w.field_u64("index", 0)
+        if route == 8 {
+            w.key("message")
+            w.begin_object()
+            w.field_str("role", "assistant")
+            w.field_str("content", text)
+            w.end_object()
+        } else { w.field_str("text", text) }
+        w.field_str("finish_reason", basalt.serve.finish_reason(reason, false))
+        w.end_object()
+        w.end_array()
+        w.field("usage", std.json.Value.parse(basalt.serve.usage_json(basalt.serve.Usage { prompt_tokens: prompt, completion_tokens: output, cached_tokens: 0, reasoning_tokens: 0 })) ?? .Null)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn stream_result(route: u64, id: u64, model: str, text: str, prompt: u64, output: u64, reason: str, include_usage: bool) -> str {
+    let frames = ""
+    if route == 8 {
+        let delta = std.json.Value.parse("{\"role\":\"assistant\"}") ?? .Null
+        frames.push(basalt.serve.sse_data(basalt.serve.chat_chunk("chatcmpl-$id", model, 0, delta, .None, .None, false)))
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("content", text)
+        w.end_object()
+        frames.push(basalt.serve.sse_data(basalt.serve.chat_chunk("chatcmpl-$id", model, 0, std.json.Value.parse(w.finish()) ?? .Null, .None, .None, false)))
+        let u = basalt.serve.Usage { prompt_tokens: prompt, completion_tokens: output, cached_tokens: 0, reasoning_tokens: 0 }
+        frames.push(basalt.serve.sse_data(basalt.serve.chat_chunk("chatcmpl-$id", model, 0, std.json.Value.parse("{}") ?? .Null, .Some(basalt.serve.finish_reason(reason, false)), .Some(u), include_usage)))
+        if include_usage { frames.push(basalt.serve.sse_data(basalt.serve.usage_chunk("chatcmpl-$id", model, 0, u))) }
+    } else if route == 9 {
+        let start = std.json.Writer.new()
+        start.begin_object()
+        start.field_str("type", "message_start")
+        start.field("message", std.json.Value.parse(rendered(route, id, model, "", prompt, 0, reason)) ?? .Null)
+        start.end_object()
+        frames.push("event: message_start\ndata: ${start.finish()}\n\n")
+        frames.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+        let delta = std.json.Writer.new()
+        delta.begin_object()
+        delta.field_str("type", "content_block_delta")
+        delta.field_u64("index", 0)
+        delta.key("delta")
+        delta.begin_object()
+        delta.field_str("type", "text_delta")
+        delta.field_str("text", text)
+        delta.end_object()
+        delta.end_object()
+        frames.push("event: content_block_delta\ndata: ${delta.finish()}\n\n")
+        frames.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+        let end = std.json.Writer.new()
+        end.begin_object()
+        end.field_str("type", "message_delta")
+        end.key("delta")
+        end.begin_object()
+        end.field_str("stop_reason", basalt.serve.stop_reason(reason, false, false))
+        end.end_object()
+        end.key("usage")
+        end.begin_object()
+        end.field_u64("output_tokens", output)
+        end.end_object()
+        end.end_object()
+        frames.push("event: message_delta\ndata: ${end.finish()}\n\n")
+        frames.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    } else {
+        frames.push(basalt.serve.sse_data(rendered(route, id, model, text, prompt, output, reason)))
+    }
+    if route != 9 { frames.push(basalt.serve.sse_done()) }
+    frames
+}
