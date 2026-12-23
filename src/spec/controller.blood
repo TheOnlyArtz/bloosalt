@@ -87,3 +87,55 @@ pub fn observe(mut c: Controller, choice: Choice, accepted: i32, matched: i32) {
         }
     }
 }
+
+/// Verification of a linear speculative draft. Each target row is the target
+/// distribution conditional on the already accepted prefix; the final row is
+/// the bonus distribution when every proposal is accepted. Caller checkpoints
+/// the model before verification and commits only the accepted prefix.
+pub struct Verification { pub accepted: u64, pub emitted: Vec<i32>, pub rejected: bool }
+pub fn verify(draft_ids: [i32], draft_rows: [Vec<f32>], target_rows: [Vec<f32>], uniforms: [f32], mut rng: basalt.kernels.SamplerRng) -> Verification fails { basalt.core.EngineError } {
+    let n = draft_ids.len()
+    if draft_rows.len() != n || target_rows.len() != n + 1 || uniforms.len() != n {
+        fail basalt.core.EngineError.InvalidConfig { field: "speculative verification", message: "row count differs from draft count" }
+    }
+    let emitted: Vec<i32> = []
+    for i in 0..n {
+        let id = draft_ids[i]
+        let q = draft_rows[i].view_of()
+        let p = target_rows[i].view_of()
+        if id < 0 || id.to_u64() >= q.len() || p.len() != q.len() || q.len() == 0 || !uniforms[i].is_finite() || uniforms[i] < 0.0 || uniforms[i] >= 1.0 {
+            fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "invalid proposal or row" }
+        }
+        let ps = 0.0f32
+        let qs = 0.0f32
+        for j in 0..q.len() {
+            if !p[j].is_finite() || !q[j].is_finite() || p[j] < 0.0 || q[j] < 0.0 {
+                fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "invalid probability" }
+            }
+            ps += p[j]
+            qs += q[j]
+        }
+        if std.f32.abs(ps - 1.0) > 0.001 || std.f32.abs(qs - 1.0) > 0.001 || q[id.to_u64()] <= 0.0 {
+            fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "unnormalized distribution" }
+        }
+        if uniforms[i] * q[id.to_u64()] < p[id.to_u64()] {
+            emitted.push(id)
+        } else {
+            let residual = basalt.kernels.speculative_residual(p, q)?
+            emitted.push(basalt.kernels.draw(mut rng, residual.view_of())?.to_i32())
+            return Verification { accepted: i, emitted, rejected: true }
+        }
+    }
+    let bonus = target_rows[n].view_of()
+    if bonus.len() == 0 { fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "empty bonus row" } }
+    let total = 0.0f32
+    for value in bonus {
+        if !value.is_finite() || value < 0.0 { fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "invalid bonus probability" } }
+        total += value
+    }
+    if std.f32.abs(total - 1.0) > 0.001 { fail basalt.core.EngineError.Malformed { area: "speculative verification", message: "unnormalized bonus distribution" } }
+    // The bonus row is used only after all draft tokens have been accepted.
+    let bonus_id = basalt.kernels.draw(mut rng, bonus)?.to_i32()
+    emitted.push(bonus_id)
+    Verification { accepted: n, emitted, rejected: false }
+}

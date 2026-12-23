@@ -12,6 +12,43 @@ test "a generated request preserves token order and maximum" {
     }
 }
 
+test "batch generation preserves its slot and generation limit" {
+    let cmd = parse("BGEN 3 12 14,5")?
+    match cmd {
+        .Generate { limit, ids, slot, batch } => {
+            assert batch
+            assert slot == .Some(3)
+            assert limit == 12
+            assert ids[0] == 14
+        }
+        _ => assert false
+    }
+    let solo = parse("SGEN 2 4 7")?
+    match solo {
+        .Generate { slot, limit, .. } => {
+            assert slot == .Some(2)
+            assert limit == 4
+        }
+        _ => assert false
+    }
+}
+
+test "batch stop targets exactly one slot" {
+    match parse("BSTOP 4")? {
+        .Stop { slot } => assert slot == .Some(4)
+        _ => assert false
+    }
+    assert (try { parse("BSTOP") }).is_err()
+    assert (try { parse("BSTOP 4 5") }).is_err()
+}
+
+test "integer prompt parser rejects trailing fields and framed commands" {
+    assert (try { parse("GEN 8 1,2 trailing") }).is_err()
+    assert (try { parse("BGEN 3 12 1,2 trailing") }).is_err()
+    assert (try { parse("GEN 0 1") }).is_err()
+    assert (try { parse("GENT 8 @3") }).is_err()
+}
+
 test "slot tokens use the batch wire prefix" {
     assert token_line(.Some(3), [21, 24]) == "BT 3 21 24"
     assert token_line(.None, [21]) == "T 21"

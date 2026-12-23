@@ -1,0 +1,12 @@
+namespace basalt.kernels
+
+test "top k preserves largest probability regardless of input order" {
+    let logits: Vec<f32> = [0.0, 1.0, 3.0, 2.0]
+    let probs = distribution(logits.view_of(), 1.0, 1, 1.0, 0.0)?
+    assert probs[2] == 1.0 && probs[0] == 0.0 && probs[3] == 0.0
+}
+test "nucleus retains the most likely token before truncation" {
+    let logits: Vec<f32> = [0.0, 10.0, 1.0]
+    let probs = distribution(logits.view_of(), 1.0, 0, 0.5, 0.0)?
+    assert probs[1] == 1.0
+}

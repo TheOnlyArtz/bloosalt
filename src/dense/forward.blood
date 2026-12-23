@@ -85,3 +85,26 @@ pub fn mrope(mut vector: Vec<f32>, positions: [i64], base: f64, rotary_dim: u64)
     }
     vector
 }
+
+/// Rotate with the model-provided pair-to-axis map (Qwen3.5 interleaves T/H/W).
+/// Unlike the legacy contiguous-axis helper, this checks every axis before mutation.
+pub fn mrope_with_axes(mut vector: Vec<f32>, positions: [i64], axes: [i32], base: f64, rotary_dim: u64) -> Vec<f32> fails { basalt.core.EngineError } {
+    if rotary_dim == 0 || rotary_dim > vector.len() || rotary_dim % 2 != 0 || axes.len() != rotary_dim / 2 || positions.len() == 0 || !base.is_finite() || base <= 0.0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "mrope", message: "invalid rotary dimensions or base" }
+    }
+    for axis in axes {
+        if axis < 0 || axis.to_u64() >= positions.len() {
+            fail basalt.core.EngineError.InvalidConfig { field: "mrope", message: "axis outside position tuple" }
+        }
+    }
+    for i in 0..axes.len() {
+        let theta = positions[axes[i].to_u64()].to_f64() / std.f64.pow(base, (2 * i).to_f64() / rotary_dim.to_f64())
+        let cosine = std.f64.cos(theta).to_f32()
+        let sine = std.f64.sin(theta).to_f32()
+        let a = vector[2 * i]
+        let b = vector[2 * i + 1]
+        vector[2 * i] = a * cosine - b * sine
+        vector[2 * i + 1] = a * sine + b * cosine
+    }
+    vector
+}

@@ -96,7 +96,28 @@ pub fn parse_pack(data: [u8], shard: u64, mut sections: Vec<Section>, mut tensor
         let dims: Vec<u64> = []
         let shape = spec.get_view("shape") ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "missing shape" }
         let .List { items } = shape.clone() else { fail basalt.core.EngineError.Malformed { area: "pack", message: "shape is not an array" } }
-        for dim in items { dims.push(dim.as_u64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid dimension" }) }
+        for dim in items {
+            let n = dim.as_u64() ?? fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid dimension" }
+            if n == 0 { fail basalt.core.EngineError.Malformed { area: "pack", message: "zero tensor dimension" } }
+            dims.push(n)
+        }
+        if dims.len() == 0 || dims.len() > 4 { fail basalt.core.EngineError.Malformed { area: "pack", message: "invalid tensor rank" } }
+        // Fixed GGML blocks are packed along the contiguous (first) axis, separately for each row.
+        // EXL3 expert rows and NVFP4 planes carry matrix side data, not ordinary GGML blocks.
+        if dtype is .EXL3_1 | .EXL3_1_5 | .EXL3_2 | .EXL3_2_5 | .EXL3_3 | .EXL3_3_5 | .EXL3_4 | .EXL3_5 | .EXL3_6 | .EXL3_7 | .EXL3_8 | .EXL3R_1 | .EXL3R_2 | .EXL3R_3 | .EXL3R_4 | .EXL3R_5 | .EXL3R_6 | .EXL3R_7 | .EXL3R_8 | .NVFP4_PLANES {
+            if len == 0 { fail basalt.core.EngineError.Malformed { area: "pack", message: "empty packed tensor" } }
+        } else {
+            let block = dtype.block()
+            if dims[0] % block.elements != 0 { fail basalt.core.EngineError.Malformed { area: "pack", message: "incomplete quantized row" } }
+            let expected = dims[0] / block.elements
+            if expected > std.u64.MAX / block.bytes { fail basalt.core.EngineError.Overflow { operation: "tensor row bytes" } }
+            expected *= block.bytes
+            for j in 1..dims.len() {
+                if expected > std.u64.MAX / dims[j] { fail basalt.core.EngineError.Overflow { operation: "tensor byte size" } }
+                expected *= dims[j]
+            }
+            if expected != len { fail basalt.core.EngineError.Malformed { area: "pack", message: "shape does not match tensor bytes" } }
+        }
         tensors.push(Tensor { name: name.clone(), dtype, dims, shard, offset: pool.offset + off, bytes: len })
     }
 }

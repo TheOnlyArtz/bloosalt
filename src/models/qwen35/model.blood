@@ -1,0 +1,92 @@
+namespace basalt.models.qwen35
+
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub geometry: Geometry,
+    pub vocab: u64
+}
+
+pub struct Session {
+    pub slot: u64,
+    pub position: i64,
+    pub history: Vec<i32>,
+    pub recurrent: Vec<Vec<f32>>,
+    pub keys: Vec<Vec<f32>>,
+    pub values: Vec<Vec<f32>>
+}
+
+/// GGUF arrays are little-endian; reject mismatched element widths before indexing.
+priv fn metadata_array(file: basalt.artifact.ModelFile, key: str) -> Vec<i64> fails { basalt.core.EngineError } {
+    for entry in file.metadata {
+        if entry.key == key {
+            if entry.value is .Array { element_type, count, bytes } {
+                let size: u64 = match element_type { 0 | 1 | 7 => 1, 2 | 3 => 2, 4 | 5 => 4, 10 | 11 => 8, _ => 0 }
+                if size == 0 || count > bytes.len() / size || count * size != bytes.len() {
+                    fail basalt.core.EngineError.Malformed { area: "qwen35", message: "invalid geometry array $key" }
+                }
+                let result: Vec<i64> = []
+                for i in 0..count {
+                    let value: u64 = 0
+                    for j in 0..size { value = value | (bytes[i * size + j].to_u64() << (8 * j).to_u32()) }
+                    if element_type == 7 && value > 1 { fail basalt.core.EngineError.Malformed { area: "qwen35", message: "invalid boolean geometry array" } }
+                    if (element_type == 1 || element_type == 3 || element_type == 5 || element_type == 11) && (value & (1u64 << (size * 8 - 1).to_u32())) != 0 {
+                        fail basalt.core.EngineError.Malformed { area: "qwen35", message: "negative geometry element" }
+                    }
+                    if value > 9223372036854775807u64 { fail basalt.core.EngineError.Malformed { area: "qwen35", message: "overflowing geometry array" } }
+                    result.push(value.to_i64())
+                }
+                return result
+            }
+            if entry.value is .Json(text) {
+                let json = std.json.Value.parse(text) catch {
+                    std.json.Bad { .. } => fail basalt.core.EngineError.Malformed { area: "qwen35", message: "invalid geometry JSON array" }
+                }
+                let .List { items } = json else {
+                    fail basalt.core.EngineError.Malformed { area: "qwen35", message: "geometry JSON value is not an array" }
+                }
+                let result: Vec<i64> = []
+                for item in items {
+                    let n = item.as_i64() ?? fail basalt.core.EngineError.Malformed { area: "qwen35", message: "geometry JSON array contains noninteger" }
+                    if n < 0 { fail basalt.core.EngineError.Malformed { area: "qwen35", message: "negative geometry element" } }
+                    result.push(n)
+                }
+                return result
+            }
+            fail basalt.core.EngineError.Malformed { area: "qwen35", message: "geometry array has wrong type" }
+        }
+    }
+    fail basalt.core.EngineError.Malformed { area: "qwen35", message: "missing geometry array $key" }
+}
+
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "qwen35" && arch != "qwen35moe" { fail basalt.core.EngineError.Unsupported { feature: "not a Qwen3.5/3.6/3.8 artifact" } }
+    let sections = metadata_array(file, "$arch.rope.dimension_sections")?
+    let has_recurrent = false
+    for entry in file.metadata {
+        if entry.key == "$arch.attention.recurrent_layers" { has_recurrent = true }
+    }
+    let recurrent_raw: Vec<i64> = if has_recurrent { metadata_array(file, "$arch.attention.recurrent_layers")? } else { [] }
+    let recurrent: Vec<bool> = []
+    for n in recurrent_raw {
+        if n != 0 && n != 1 { fail basalt.core.EngineError.Malformed { area: "qwen35", message: "recurrent layer flag is not boolean" } }
+        recurrent.push(n == 1)
+    }
+    let geometry = read_geometry(file, sections, recurrent)?
+    if req.max_context > geometry.context {
+        fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds Qwen native context" }
+    }
+    let embedding = basalt.artifact.tensor(file, "token_embd.weight")?
+    let output = basalt.artifact.tensor(file, "output.weight")?
+    if embedding.dims.len() != 2 || embedding.dims[0] != geometry.hidden.to_u64() || output.dims.len() != 2 || output.dims[0] != embedding.dims[0] || output.dims[1] != embedding.dims[1] {
+        fail basalt.core.EngineError.Malformed { area: "qwen35", message: "token and output matrices have incompatible dimensions" }
+    }
+    Model { file: move file, geometry: move geometry, vocab: embedding.dims[1] }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
+    }
+    Session { slot, position: 0, history: [], recurrent: [], keys: [], values: [] }
+}

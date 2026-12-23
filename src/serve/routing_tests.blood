@@ -4,6 +4,12 @@ test "Anthropic messages route takes POST only" {
     assert route("POST", "/v1/messages") is .Messages && route("GET", "/v1/messages") is .Missing
 }
 
+test "health aliases and metrics expose only GET routes" {
+    assert route("GET", "/api/health") is .Health
+    assert route("GET", "/metrics") is .Metrics
+    assert route("POST", "/metrics") is .Missing
+}
+
 test "bearer and x-api-key authentication accept the configured secret" {
     assert authorized("secret", "Bearer secret", "") && authorized("secret", "", "secret")
 }

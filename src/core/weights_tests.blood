@@ -1,5 +1,17 @@
 namespace basalt.core
 
+test "Q4_1 materialization applies the affine minimum" {
+    let data: Vec<u8> = [0, 60, 0, 56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let t = basalt.artifact.Tensor { name: "block", dtype: .Q4_1, dims: [32], shard: 0, offset: 0, bytes: 20 }
+    let file = basalt.artifact.ModelFile { shards: [data], tensors: [t], metadata: [], sections: [] }
+    let store = WeightStore.from_file(move file)
+    let spec = TensorSpec { name: "block", shape: TensorShape { dims: [32] }, dtype: .Q4_1, offset: 0 }
+    let values = materialize(store, spec)?
+    assert values.len() == 32
+    assert values[0] == 0.5
+    assert values[31] == 0.5
+}
+
 test "a missing weight is rejected" {
     let file = basalt.artifact.ModelFile { shards: [], tensors: [], metadata: [], sections: [] }
     let weights = WeightStore.from_file(move file)

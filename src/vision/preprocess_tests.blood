@@ -12,6 +12,18 @@ test "P6 pixel bytes are read in RGB order" {
     }
 }
 
+test "PPM header comments and distinct dimensions advance the cursor" {
+    let data: Vec<u8> = [80, 54, 10, 35, 32, 110, 111, 116, 101, 10, 49, 32, 50, 10, 50, 53, 53, 10, 1, 2, 3, 4, 5, 6]
+    let decoded = decode_ppm(data, 2)
+    assert decoded is .Some(_)
+    if decoded is .Some(img) {
+        assert img.w == 1
+        assert img.h == 2
+        assert img.rgb[0] == 1
+        assert img.rgb[5] == 6
+    }
+}
+
 test "PPM dimensions are checked before allocation" {
     let data: Vec<u8> = [80, 54, 10, 57, 57, 32, 57, 57, 10, 50, 53, 53, 10]
     assert basalt.vision.decode_ppm(data, 64) is .None

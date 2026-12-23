@@ -21,3 +21,24 @@ test "delta update records the new value on unit key" {
     let readback = delta_read(updated.view_of(), k.view_of())
     assert readback[0] == 3.0 && readback[1] == 4.0
 }
+test "decay applies before delta prediction for nonzero state" {
+    let state: Vec<f32> = [4.0]
+    let k: Vec<f32> = [1.0]
+    let v: Vec<f32> = [3.0]
+    let updated = delta_update(mut state, k.view_of(), v.view_of(), 1.0, 0.5)
+    assert updated[0] == 3.0
+}
+test "empty attention cache does not divide by zero" {
+    let q: Vec<f32> = [1.0]
+    let empty: Vec<f32> = []
+    let result = attend(q.view_of(), empty.view_of(), empty.view_of(), 1)
+    assert result.len() == 0
+}
+test "explicit axes rotate height while leaving temporal pairs untouched" {
+    let v: Vec<f32> = [1.0, 0.0, 1.0, 0.0]
+    let positions: Vec<i64> = [0, 1, 0]
+    let axes: Vec<i32> = [0, 1]
+    let result = mrope_with_axes(mut v, positions.view_of(), axes.view_of(), 10000.0, 4)?
+    assert result[0] == 1.0 && result[1] == 0.0
+    assert result[3] > 0.0
+}

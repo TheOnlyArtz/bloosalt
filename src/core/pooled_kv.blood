@@ -43,6 +43,9 @@ pub fn PooledKv.growth(kv: PooledKv, positions: u64) -> u64 fails { EngineError 
 
 /// Computes all sizes before changing either pool or session. A short pool refuses atomically.
 pub fn PooledKv.back(mut kv: PooledKv, mut pool: KvPool, positions: u64) -> bool fails { EngineError } {
+    for r in kv.regions {
+        if !r.fixed && positions > r.positions { return false }
+    }
     let delta = kv.growth(positions)?
     let extra = if kv.positions == 0 && positions > 0 { kv.unmapped } else { 0 }
     if extra > 18446744073709551615 - delta { fail EngineError.Overflow { operation: "KV admission" } }
@@ -56,6 +59,9 @@ pub fn PooledKv.back(mut kv: PooledKv, mut pool: KvPool, positions: u64) -> bool
 }
 
 pub fn PooledKv.trim(mut kv: PooledKv, mut pool: KvPool, positions: u64) fails { EngineError } {
+    for r in kv.regions {
+        if !r.fixed && positions > r.positions { fail EngineError.Malformed { area: "KV", message: "trim beyond reserved positions" } }
+    }
     for i in 0..kv.regions.len() {
         let want = rounded_bytes(kv.regions[i], positions)?
         if want < kv.regions[i].backed {

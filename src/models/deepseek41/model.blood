@@ -46,6 +46,11 @@ pub fn load(file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Mo
     if context < 1024 || context > native {
         fail basalt.core.EngineError.InvalidConfig { field: "max-context", message: "outside DeepSeek pack context" }
     }
+    let tokens = basalt.artifact.tensor(file, "token_embd.weight")?
+    let output = basalt.artifact.tensor(file, "output.weight")?
+    if tokens.dims.len() != 2 || output.dims.len() != 2 || tokens.dims[0] != embedding.to_u64() || output.dims[0] != tokens.dims[0] || output.dims[1] != tokens.dims[1] {
+        fail basalt.core.EngineError.Malformed { area: "deepseek41", message: "embedding and output matrices have incompatible shape" }
+    }
     Model { file: file.clone(), layers, embedding, experts, used, context, kv_fp8: req.kv == "fp8", skip_prompt: req.prompt_skip }
 }
 

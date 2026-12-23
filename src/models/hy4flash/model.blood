@@ -1,0 +1,63 @@
+namespace basalt.models.hy4flash
+
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub layers: i64,
+    pub width: i64,
+    pub context: i64,
+    pub experts: i64,
+    pub used: i64,
+    pub vocab: u64
+}
+
+pub struct Session {
+    pub slot: u64,
+    pub position: i64,
+    pub history: Vec<i32>,
+    pub latent_keys: Vec<Vec<f32>>,
+    pub rotary_keys: Vec<Vec<f32>>,
+    pub streams: Vec<Vec<f32>>
+}
+
+priv fn number(file: basalt.artifact.ModelFile, name: str) -> i64 fails { basalt.core.EngineError } {
+    let key = "hy4flash.$name"
+    basalt.artifact.metadata_i64(file, key) ?? fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "missing geometry $key" }
+}
+
+/// The native pack stores geometry separately from its GGUF metadata.
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "arch") ?? basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "hy4flash" && arch != "hy_v4_flash" { fail basalt.core.EngineError.Unsupported { feature: "not a Hy4-flash pack" } }
+    let blocks = number(file, "block_count")?
+    let nextn = number(file, "nextn_predict_layers")?
+    let layers = blocks - nextn
+    let width = number(file, "embedding_length")?
+    let context = number(file, "context_length")?
+    let experts = number(file, "expert_count")?
+    let used = number(file, "expert_used_count")?
+    let latent = number(file, "attention.kv_lora_rank")?
+    let qk = number(file, "attention.key_length_mla")?
+    let value = number(file, "attention.value_length_mla")?
+    let rope = number(file, "rope.dimension_count")?
+    let streams = number(file, "hyper_connection.count")?
+    let shared = number(file, "expert_shared_count")?
+    let expert_width = number(file, "expert_feed_forward_length")?
+    let expert_latent = number(file, "expert_latent_length")?
+    if layers <= 0 || width <= 0 || width % 32 != 0 || context <= 0 || experts <= 0 || experts > 512 || used <= 0 || used > 16 || used > experts || latent != 512 || qk != 256 || value != 256 || rope != 64 || streams != 4 || shared != 1 || expert_width != expert_latent || expert_latent <= 0 {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "incompatible four-stream MLA and expert geometry" }
+    }
+    if req.max_context > context { fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds Hy4 native context" } }
+    let embedding = basalt.artifact.tensor(file, "token_embd.weight")?
+    let output = basalt.artifact.tensor(file, "output.weight")?
+    if embedding.dims.len() != 2 || output.dims.len() != 2 || embedding.dims[0] != width.to_u64() || output.dims[0] != embedding.dims[0] || embedding.dims[1] != output.dims[1] {
+        fail basalt.core.EngineError.Malformed { area: "hy4flash", message: "embedding and output matrices have incompatible shape" }
+    }
+    Model { file: move file, layers, width, context, experts, used, vocab: embedding.dims[1] }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.layers <= 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
+    }
+    Session { slot, position: 0, history: [], latent_keys: [], rotary_keys: [], streams: [] }
+}

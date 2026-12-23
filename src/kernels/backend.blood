@@ -25,9 +25,6 @@ pub service Backend {
     fn synchronize(stream: StreamId) fails { basalt.core.EngineError };
     fn available(kind: KernelKind) -> bool;
 }
-/// CPU backend supports every reference compute kernel; no device reservation or FFI is required.
-pub fn cpu_capable(kind: KernelKind) -> bool {
-    match kind {
-        .Matmul | .QuantMatmul | .Rope | .Attention | .Softmax | .RmsNorm | .Silu | .Gelu | .Gather | .Scatter | .Route | .Sample => true
-    }
-}
+/// Capability of the Backend service, not of standalone pure helpers.
+/// No Backend provider is installed yet; never advertise a launchable kernel.
+pub fn cpu_capable(kind: KernelKind) -> bool { false }

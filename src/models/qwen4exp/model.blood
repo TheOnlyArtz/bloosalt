@@ -1,0 +1,51 @@
+namespace basalt.models.qwen4exp
+
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub geometry: Geometry,
+    pub vocab: u64
+}
+
+pub struct Session {
+    pub slot: u64,
+    pub position: u64,
+    pub history: Vec<i32>,
+    pub recurrent: Vec<Vec<f32>>,
+    pub keys: Vec<Vec<f32>>,
+    pub values: Vec<Vec<f32>>
+}
+
+priv fn positive(file: basalt.artifact.ModelFile, key: str) -> u64 fails { basalt.core.EngineError } {
+    let n = basalt.artifact.metadata_i64(file, key) ?? fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "missing $key" }
+    if n <= 0 { fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "nonpositive $key" } }
+    n.to_u64()
+}
+
+/// A shape is selected from the pack, never guessed from its filename.
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "arch") ?? basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "qwen4exp" { fail basalt.core.EngineError.Unsupported { feature: "not a qwen4exp pack" } }
+    let layers = positive(file, "qwen4exp.block_count")?
+    let hidden = positive(file, "qwen4exp.embedding_length")?
+    let shape = if layers == 48 && hidden == 2560 { flash_geometry() } else if layers == 40 && hidden == 2048 {
+        let index = positive(file, "qwen4exp.attention.indexer.key_length")?
+        if index == 256 { moe_geometry() } else { a3b_geometry() }
+    } else { fail basalt.core.EngineError.Unsupported { feature: "unknown Flash-Next geometry" } }
+    validate(shape)?
+    if req.max_context > 0 && req.max_context.to_u64() > shape.context {
+        fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds Flash-Next native context" }
+    }
+    let embedding = basalt.artifact.tensor(file, "token_embd.weight")?
+    let output = basalt.artifact.tensor(file, "output.weight")?
+    if embedding.dims.len() != 2 || embedding.dims[0] != shape.hidden || output.dims.len() != 2 || output.dims[0] != shape.hidden || output.dims[1] != embedding.dims[1] {
+        fail basalt.core.EngineError.Malformed { area: "qwen4exp", message: "embedding or output shape differs from selected geometry" }
+    }
+    Model { file: move file, geometry: shape, vocab: embedding.dims[1] }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.geometry.layers == 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
+    }
+    Session { slot, position: 0, history: [], recurrent: [], keys: [], values: [] }
+}

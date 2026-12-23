@@ -30,3 +30,19 @@ test "controller never chooses more than available lookup drafts" {
     let choice = choose(c, 2, 20, false)
     assert choice.k <= 2
 }
+test "verification accepts drafts and emits target bonus" {
+    let ids: Vec<i32> = [0]
+    let q: Vec<Vec<f32>> = [[1.0, 0.0]]
+    let p: Vec<Vec<f32>> = [[1.0, 0.0], [0.0, 1.0]]
+    let u: Vec<f32> = [0.5]
+    let result = verify(ids.view_of(), q.view_of(), p.view_of(), u.view_of(), basalt.kernels.SamplerRng { state: 0 })?
+    assert result.accepted == 1 && result.emitted[0] == 0 && result.emitted[1] == 1
+}
+test "verification samples positive residual upon rejection" {
+    let ids: Vec<i32> = [0]
+    let q: Vec<Vec<f32>> = [[0.75, 0.25]]
+    let p: Vec<Vec<f32>> = [[0.0, 1.0], [0.0, 1.0]]
+    let u: Vec<f32> = [0.5]
+    let result = verify(ids.view_of(), q.view_of(), p.view_of(), u.view_of(), basalt.kernels.SamplerRng { state: 0 })?
+    assert result.accepted == 0 && result.rejected && result.emitted[0] == 1
+}

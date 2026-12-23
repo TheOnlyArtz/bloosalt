@@ -1,0 +1,60 @@
+namespace basalt.models.inkling2
+
+pub struct Model {
+    pub file: basalt.artifact.ModelFile,
+    pub visits: Vec<Visit>,
+    pub width: i64,
+    pub context: i64,
+    pub vocab: u64
+}
+
+pub struct Session {
+    pub slot: u64,
+    pub position: i64,
+    pub history: Vec<i32>,
+    pub visit_keys: Vec<Vec<f32>>,
+    pub visit_values: Vec<Vec<f32>>,
+    pub convolutions: Vec<Vec<f32>>
+}
+
+priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
+    let n = basalt.artifact.metadata_i64(file, "inkling2.$key") ?? fail basalt.core.EngineError.Malformed { area: "inkling2", message: "missing $key" }
+    if n <= 0 { fail basalt.core.EngineError.Malformed { area: "inkling2", message: "nonpositive $key" } }
+    n
+}
+
+pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) -> Model fails { basalt.core.EngineError } {
+    let arch = basalt.artifact.metadata_string(file, "arch") ?? basalt.artifact.metadata_string(file, "general.architecture") ?? ""
+    if arch != "inkling2" { fail basalt.core.EngineError.Unsupported { feature: "not an Inkling 2 pack" } }
+    let layers = number(file, "block_count")?
+    let width = number(file, "embedding_length")?
+    let heads = number(file, "attention.head_count")?
+    let kv_heads = number(file, "attention.head_count_kv")?
+    let head_width = number(file, "attention.key_length")?
+    let window = number(file, "attention.sliding_window")?
+    let block = number(file, "attn_res.block_size")?
+    let start = number(file, "loop.start")?
+    let end = number(file, "loop.end")?
+    let passes = basalt.artifact.metadata_i64(file, "inkling2.loop.count") ?? 1
+    if passes <= 0 { fail basalt.core.EngineError.Malformed { area: "inkling2", message: "invalid loop pass count" } }
+    let context = number(file, "context_length")?
+    if layers != 24 || width != 2304 || heads != 24 || kv_heads != 8 || head_width != 128 || window != 1024 || layers > 2147483647 || block > 2147483647 || start > 2147483647 || end > 2147483647 || passes > 2147483647 {
+        fail basalt.core.EngineError.Malformed { area: "inkling2", message: "unsupported Inkling layer or attention layout" }
+    }
+    let visits = loop_visits(layers.to_i32(), start.to_i32(), end.to_i32(), passes.to_i32())?
+    let _ = walk(layers.to_i32(), block.to_i32(), start.to_i32(), end.to_i32(), passes.to_i32())?
+    if req.max_context > context { fail basalt.core.EngineError.InvalidConfig { field: "max_context", message: "exceeds Inkling context" } }
+    let embedding = basalt.artifact.tensor(file, "token_embd.weight")?
+    let output = basalt.artifact.tensor(file, "output.weight")?
+    if embedding.dtype != .BF16 || output.dtype != .BF16 || embedding.dims.len() != 2 || output.dims.len() != 2 || embedding.dims[0] != width.to_u64() || output.dims[0] != embedding.dims[0] || embedding.dims[1] != output.dims[1] {
+        fail basalt.core.EngineError.Malformed { area: "inkling2", message: "embedding and output require matching BF16 matrices" }
+    }
+    Model { file: move file, visits: move visits, width, context, vocab: embedding.dims[1] }
+}
+
+pub fn make_session(m: Model, slot: u64, req: basalt.core.LoadRequest) -> Session fails { basalt.core.EngineError } {
+    if req.sessions <= 0 || slot >= req.sessions.to_u64() || m.visits.len() == 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "slot outside configured sessions" }
+    }
+    Session { slot, position: 0, history: [], visit_keys: [], visit_values: [], convolutions: [] }
+}

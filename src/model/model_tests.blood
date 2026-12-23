@@ -13,3 +13,10 @@ test "stage timing grows with verification chunks" {
     let t = stage_tuner(16, 8, 1, true)
     assert read_ms(t, 8, 1.0, 1.0, 5) > read_ms(t, 8, 1.0, 1.0, 4)
 }
+test "no peer devices leaves experts unassigned without dividing by zero" {
+    let bytes: Vec<u64> = [8]
+    let room: Vec<u64> = []
+    let shares: Vec<f64> = []
+    let owners = deal_experts(bytes.view_of(), room.view_of(), shares.view_of())
+    assert owners.len() == 1 && owners[0] == -1
+}
