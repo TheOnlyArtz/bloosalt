@@ -1,0 +1,158 @@
+namespace basalt.models.glm5next
+
+priv fn encode(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        let b = value.to_bits()
+        for j in 0..4 { out.push(((b >> (j * 8)) & 255).to_u8()) }
+    }
+    out
+}
+priv fn decode(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "GLM state", message: "unaligned float data" } }
+    let out: Vec<f32> = []
+    for j in 0..bytes.len() / 4 {
+        let p = j * 4
+        out.push(std.f32.from_bits(bytes[p].to_u32() | (bytes[p + 1].to_u32() << 8) |
+            (bytes[p + 2].to_u32() << 16) | (bytes[p + 3].to_u32() << 24)))
+    }
+    out
+}
+
+/// A genuine forward for the all-dense KDA path. Do not silently replace a
+/// sparse-MLA or routed-expert block by this path: those require index cells
+/// and the expert section, neither of which is represented by dense tensors.
+pub fn forward(mut m: Model, mut s: Session, token: i32) -> Vec<f32> fails { basalt.core.EngineError } {
+    let g = m.geometry
+    if token < 0 || token.to_i64() >= g.vocab {
+        fail basalt.core.EngineError.InvalidConfig { field: "token", message: "token outside vocabulary" }
+    }
+    if g.dense_lead != g.blocks - g.nextn {
+        fail basalt.core.EngineError.Unsupported { feature: "GLM routed expert and sparse MLA layers require packed expert/indexer CPU kernels" }
+    }
+    let embedding = basalt.artifact.tensor(m.file, "token_embd.weight")?
+    if embedding.dims.len() != 2 || embedding.dims[0] != g.width.to_u64() || embedding.dims[1] != g.vocab.to_u64() {
+        fail basalt.core.EngineError.Malformed { area: "GLM embedding", message: "wrong dimensions" }
+    }
+    let table = basalt.core.materialize(basalt.core.WeightStore.from_file(m.file.clone()),
+        basalt.core.TensorSpec { name: "token_embd.weight", shape: basalt.core.TensorShape { dims: embedding.dims.clone() }, dtype: embedding.dtype, offset: embedding.offset })?
+    let x: Vec<f32> = []
+    for i in 0..g.width.to_u64() { x.push(table[token.to_u64() * g.width.to_u64() + i]) }
+    for layer in 0..(g.blocks - g.nextn).to_u64() {
+        let p = "blk.$layer"
+        let norm = basalt.artifact.tensor(m.file, "$p.attn_norm.weight")?
+        if norm.dims != [g.width.to_u64()] { fail basalt.core.EngineError.Malformed { area: "GLM", message: "attention norm shape" } }
+        let nw = basalt.core.materialize(basalt.core.WeightStore.from_file(m.file.clone()),
+            basalt.core.TensorSpec { name: norm.name.clone(), shape: basalt.core.TensorShape { dims: norm.dims.clone() }, dtype: norm.dtype, offset: norm.offset })?
+        let normalized = basalt.kernels.rms_norm(x, nw, 0.000001)?
+        let d = g.heads.to_u64() * g.kda_head.to_u64()
+        if s.convolution[layer].len() == 0 { s.convolution[layer] = [0.0 for _ in 0..(g.conv - 1).to_u64() * 3 * d] }
+        if s.recurrent[layer].len() == 0 { s.recurrent[layer] = [0.0 for _ in 0..g.heads.to_u64() * g.kda_head.to_u64() * g.kda_head.to_u64()] }
+        let (q, k, v, history) = kda_front(m.file, layer, normalized, g.heads.to_u64(), g.kda_head.to_u64(), g.conv.to_u64(), s.convolution[layer].clone())?
+        s.convolution[layer] = move history
+        let gates: Vec<f32> = [1.0 for _ in 0..g.heads.to_u64()]
+        let (state, read) = kda_heads(mut s.recurrent[layer], q, k, v, gates, g.heads.to_u64(), g.kda_head.to_u64())?
+        s.recurrent[layer] = move state
+        let output = basalt.artifact.tensor(m.file, "$p.attn_output.weight")?
+        if output.dims != [d, g.width.to_u64()] { fail basalt.core.EngineError.Malformed { area: "GLM", message: "attention output shape" } }
+        let ow = basalt.core.materialize(basalt.core.WeightStore.from_file(m.file.clone()),
+            basalt.core.TensorSpec { name: output.name.clone(), shape: basalt.core.TensorShape { dims: output.dims.clone() }, dtype: output.dtype, offset: output.offset })?
+        let attn = basalt.kernels.gemv(ow, read, g.width.to_u64())?
+        for i in 0..x.len() { x[i] += attn[i] }
+        let ffn = dense_ffn(m.file, layer, x, g.dense_width.to_u64(), 7.0)?
+        for i in 0..x.len() { x[i] += ffn[i] }
+    }
+    let output = basalt.artifact.tensor(m.file, "output.weight")?
+    if output.dims != [g.width.to_u64(), g.vocab.to_u64()] { fail basalt.core.EngineError.Malformed { area: "GLM", message: "head shape" } }
+    let ow = basalt.core.materialize(basalt.core.WeightStore.from_file(m.file.clone()),
+        basalt.core.TensorSpec { name: output.name.clone(), shape: basalt.core.TensorShape { dims: output.dims.clone() }, dtype: output.dtype, offset: output.offset })?
+    s.position += 1
+    basalt.kernels.gemv(ow, x, g.vocab.to_u64())?
+}
+
+pub fn decode_window(mut m: Model, mut s: Session, req: basalt.core.DecodeRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos != s.position || req.pos < 0 || req.tokens.len() == 0 || req.pos > m.geometry.context || req.tokens.len() > (m.geometry.context - req.pos).to_u64() || req.history_len < 0 || req.history_len.to_u64() > req.history.len() {
+        fail basalt.core.EngineError.InvalidConfig { field: "window", message: "invalid position or history" }
+    }
+    let logits: Vec<f32> = []
+    let rows: Vec<i32> = []
+    for token in req.tokens {
+        logits = forward(mut m, mut s, token)?
+        if req.want_row_tokens { rows.push(basalt.kernels.greedy(logits)?.to_i32()) }
+    }
+    s.last_logits = logits.clone()
+    let next = if req.want_next_token { .Some(basalt.kernels.greedy(logits)?.to_i32()) } else { .None }
+    basalt.core.Result { status: .Ok, message: "", next_token: next, row_tokens: rows, logits: if req.want_logits { logits } else { [] }, tree_accepted: .None }
+}
+
+pub fn prefill_chunk(mut m: Model, mut s: Session, req: basalt.core.PrefillRequest) -> basalt.core.Result fails { basalt.core.EngineError } {
+    if req.pos != s.position || req.pos < 0 || req.tokens.len() == 0 || req.pos > m.geometry.context || req.tokens.len() > (m.geometry.context - req.pos).to_u64() || req.total_tokens < req.tokens.len().to_i32() || req.chunk_rows < 0 {
+        fail basalt.core.EngineError.InvalidConfig { field: "prefill", message: "invalid position or rows" }
+    }
+    let logits: Vec<f32> = []
+    for token in req.tokens { logits = forward(mut m, mut s, token)? }
+    s.last_logits = logits.clone()
+    basalt.core.Result { status: .Ok, message: "", next_token: .None, row_tokens: [], logits, tree_accepted: .None }
+}
+
+pub fn draft_begin(mut m: Model, mut s: Session, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "GLM next-n drafter requires MTP expert tensors" }
+}
+pub fn draft_end(mut m: Model, mut s: Session, max_n: i32) -> basalt.model.Drafts fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "GLM next-n drafter requires MTP expert tensors" }
+}
+pub fn save_cells(mut s: Session, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    if positions != s.position { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "incomplete checkpoint" } }
+    let result: Vec<basalt.core.ConversationKv> = []
+    for i in 0..s.keys.len() {
+        result.push(basalt.core.ConversationKv { layer: i.to_i32(), page_size: 1, cells: positions,
+            key: encode(s.keys[i]), value: encode(s.values[i]) })
+    }
+    result
+}
+pub fn restore_cells(mut s: Session, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    if positions < 0 || kv.len() != s.keys.len() { fail basalt.core.EngineError.Malformed { area: "GLM KV", message: "layer count or position" } }
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for i in 0..kv.len() {
+        if kv[i].layer != i.to_i32() || kv[i].cells != positions { fail basalt.core.EngineError.Malformed { area: "GLM KV", message: "misordered checkpoint" } }
+        keys.push(decode(kv[i].key)?)
+        values.push(decode(kv[i].value)?)
+    }
+    s.keys = move keys
+    s.values = move values
+    s.position = positions
+}
+pub fn running_state(mut s: Session, pos: i64, save: bool) -> basalt.model.RunningState fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "position", message: "checkpoint not at current position" } }
+    let head: Vec<u8> = []
+    if save {
+        for i in 0..s.recurrent.len() {
+            for byte in encode(s.recurrent[i]) { head.push(byte) }
+            for byte in encode(s.convolution[i]) { head.push(byte) }
+        }
+    }
+    basalt.model.RunningState { head, regions: [], stream: basalt.kernels.StreamId { value: 0 } }
+}
+pub fn running_restored(mut s: Session, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "position", message: "checkpoint not at current position" } }
+    let at: u64 = 0
+    let recurrent: Vec<Vec<f32>> = []
+    let convolution: Vec<Vec<f32>> = []
+    for i in 0..s.recurrent.len() {
+        let nr = s.recurrent[i].len() * 4
+        let nc = s.convolution[i].len() * 4
+        if at > head.len() || nr > head.len() - at || nc > head.len() - at - nr {
+            fail basalt.core.EngineError.Malformed { area: "GLM running state", message: "truncated recurrent checkpoint" }
+        }
+        recurrent.push(decode(head[at..at + nr])?)
+        convolution.push(decode(head[at + nr..at + nr + nc])?)
+        at += nr + nc
+    }
+    if at != head.len() { fail basalt.core.EngineError.Malformed { area: "GLM running state", message: "trailing checkpoint bytes" } }
+    s.recurrent = move recurrent
+    s.convolution = move convolution
+}
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 }
+}

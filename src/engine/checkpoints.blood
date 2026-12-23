@@ -26,10 +26,13 @@ pub fn Checkpoints.best(c: Checkpoints, prompt: Vec<i32>) -> Option<u64> {
     let length: u64 = 0
     for i in 0..c.entries.len() {
         let e = c.entries[i]
-        if e.positions >= 0 && e.positions.to_u64() <= prompt.len() && e.prompt.len() >= e.positions.to_u64() {
+        if e.positions >= 0 && e.positions.to_u64() <= prompt.len() && e.prompt.len() == e.positions.to_u64() {
             let prefix = true
             for j in 0..e.positions.to_u64() {
-                if e.prompt[j] != prompt[j] { prefix = false; break }
+                if e.prompt[j] != prompt[j] {
+                    prefix = false
+                    break
+                }
             }
             if prefix && e.positions.to_u64() > length {
                 best = .Some(i)

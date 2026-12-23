@@ -10,7 +10,23 @@ priv fn bool_meta(file: basalt.artifact.ModelFile, suffix: str) -> bool {
     false
 }
 priv fn layer_pattern(file: basalt.artifact.ModelFile, layers: i64) -> Vec<bool> fails { basalt.core.EngineError } {
-    let raw = basalt.artifact.metadata_json(file, "gemma4.attention.sliding_window_pattern") ?? fail basalt.core.EngineError.Malformed { area: "gemma4", message: "missing sliding attention pattern" }
+    let key = "gemma4.attention.sliding_window_pattern"
+    for entry in file.metadata {
+        if entry.key == key {
+            if entry.value is .Array { element_type, count, bytes } {
+                if element_type != 7 || count != layers.to_u64() || bytes.len() != count {
+                    fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid GGUF attention pattern" }
+                }
+                let flags: Vec<bool> = []
+                for byte in bytes {
+                    if byte > 1 { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid boolean in pattern" } }
+                    flags.push(byte == 1)
+                }
+                return flags
+            }
+        }
+    }
+    let raw = basalt.artifact.metadata_json(file, key) ?? fail basalt.core.EngineError.Malformed { area: "gemma4", message: "missing sliding attention pattern" }
     let json = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid attention pattern" } }
     let .List { items } = json else { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "attention pattern is not an array" } }
     if items.len() != layers.to_u64() { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "attention pattern length mismatch" } }

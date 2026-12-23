@@ -1,0 +1,20 @@
+namespace basalt.scheduler
+
+test "greedy prefill sampling chooses greatest logit" {
+    let params = basalt.core.SamplingParams { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0, seed: 1 }
+    assert sample([0.2, -3.0, 1.5], [1], params, 1)? == 2
+}
+
+test "a refused verifier window leaves the request unchanged" {
+    let params = basalt.core.SamplingParams { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0, seed: 1 }
+    let slots = basalt.engine.new_slots(2, 64)?
+    let id = slots.enqueue([3, 4], params, 5)?
+    assert slots.admit(id, 0)
+    let before = slots.requests[0].clone()
+    let refused = basalt.core.Result { status: .Refused, message: "capacity", next_token: .None, row_tokens: [], logits: [], tree_accepted: .None }
+    let outcome = basalt.program.serve.commit(before, refused, [])?
+    assert outcome.request.produced == 0
+    assert outcome.request.read == 0
+    assert outcome.request.slot == .Some(0)
+    assert outcome.events[0].kind == .Waiting
+}

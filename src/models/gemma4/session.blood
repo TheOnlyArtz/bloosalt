@@ -1,0 +1,72 @@
+namespace basalt.models.gemma4
+
+priv fn encode_float(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        let bits = value.to_bits()
+        for shift in 0..4 { out.push(((bits >> (8 * shift)) & 255).to_u8()) }
+    }
+    out
+}
+priv fn decode_float(bytes: [u8]) -> Vec<f32> fails { basalt.core.EngineError } {
+    if bytes.len() % 4 != 0 { fail basalt.core.EngineError.Malformed { area: "gemma4 KV", message: "unaligned cache" } }
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        let at = 4 * i
+        let bits = bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+/// Save only complete prefixes; the first retained position of sliding caches is derived from
+/// the page_size field, while cells records their complete committed position count.
+pub fn save_cells(mut s: Session, positions: i64) -> Vec<basalt.core.ConversationKv> fails { basalt.core.EngineError } {
+    if positions != s.position { fail basalt.core.EngineError.InvalidConfig { field: "positions", message: "not a committed prefix" } }
+    let out: Vec<basalt.core.ConversationKv> = []
+    for i in 0..s.cache.len() {
+        out.push(basalt.core.ConversationKv { layer: i.to_i32(), page_size: s.cache[i].first + 1, cells: positions,
+            key: encode_float(s.cache[i].keys), value: encode_float(s.cache[i].values) })
+    }
+    out
+}
+pub fn restore_cells(mut s: Session, kv: Vec<basalt.core.ConversationKv>, positions: i64) fails { basalt.core.EngineError } {
+    if positions < 0 || kv.len() != s.cache.len() { fail basalt.core.EngineError.Malformed { area: "gemma4 KV", message: "layer count or position" } }
+    let restored: Vec<LayerCache> = []
+    for i in 0..kv.len() {
+        if kv[i].layer != i.to_i32() || kv[i].cells != positions || kv[i].page_size <= 0 || kv[i].page_size > positions + 1 {
+            fail basalt.core.EngineError.Malformed { area: "gemma4 KV", message: "invalid layer prefix" }
+        }
+        let keys = decode_float(kv[i].key)?
+        let values = decode_float(kv[i].value)?
+        if keys.len() != values.len() { fail basalt.core.EngineError.Malformed { area: "gemma4 KV", message: "key and value lengths differ" } }
+        restored.push(LayerCache { keys, values, first: kv[i].page_size - 1 })
+    }
+    s.cache = move restored
+    s.position = positions
+    s.last_logits = []
+}
+pub fn running_state(mut s: Session, pos: i64, save: bool) -> basalt.model.RunningState fails { basalt.core.EngineError } {
+    if pos != s.position { fail basalt.core.EngineError.InvalidConfig { field: "running_state", message: "position differs from cache" } }
+    basalt.model.RunningState { head: [], regions: [], stream: basalt.kernels.StreamId { value: 0 } }
+}
+pub fn running_restored(mut s: Session, pos: i64, head: Vec<u8>) fails { basalt.core.EngineError } {
+    if pos != s.position || head.len() != 0 { fail basalt.core.EngineError.Malformed { area: "gemma4 state", message: "unexpected recurrent state" } }
+}
+pub fn expert_counts(s: Session) -> basalt.model.ExpertCounts {
+    basalt.model.ExpertCounts { hits: 0, lookups: 0, offloaded: 0, files: 0 }
+}
+pub fn max_window(m: Model) -> i64 { m.geometry.context }
+pub fn max_verify_window(m: Model) -> i64 { m.geometry.context }
+pub fn window_limit(m: Model) -> i64 { m.geometry.context }
+pub fn own_window(m: Model) -> i64 { m.geometry.context }
+pub fn kv_bytes(s: Session) -> u64 {
+    let count: u64 = 0
+    for layer in s.cache { count += layer.keys.len() + layer.values.len() }
+    count * 4
+}
+pub fn draft_begin(mut m: Model, mut s: Session, anchor: i32, pos: i64, n: i32) -> basalt.core.Result fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "Gemma 4 assistant drafter not loaded" }
+}
+pub fn draft_end(mut m: Model, mut s: Session, max_n: i32) -> basalt.model.Drafts fails { basalt.core.EngineError } {
+    fail basalt.core.EngineError.Unsupported { feature: "Gemma 4 assistant drafter not loaded" }
+}

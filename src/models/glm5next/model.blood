@@ -16,7 +16,7 @@ pub struct Session {
 }
 
 priv fn number(file: basalt.artifact.ModelFile, key: str) -> i64 fails { basalt.core.EngineError } {
-    basalt.artifact.metadata_i64(file, "glm5-next.$key") ?? fail basalt.core.EngineError.Malformed { area: "glm5next", message: "missing geometry key $key" }
+    (basalt.artifact.metadata_i64(file, "glm5-next.$key") ?? basalt.artifact.metadata_i64(file, "glm5next.$key")) ?? fail basalt.core.EngineError.Malformed { area: "glm5next", message: "missing geometry key $key" }
 }
 
 /// No borrowed metadata is retained: the model owns the validated artifact's backing bytes.

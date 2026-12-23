@@ -1,0 +1,130 @@
+namespace basalt.scheduler
+
+/// One session belongs to each physical slot. A slot is never reassigned until
+/// its previous request has finished or has saved both KV and recurrent state.
+pub struct Engine {
+    pub model: basalt.model.LoadedModel
+    pub sessions: Vec<basalt.model.SessionState>
+    pub slots: basalt.engine.Slots
+    pub events: Vec<basalt.program.serve.Event>
+    pub cache: basalt.engine.Checkpoints
+    pub eos: Vec<i32>
+    pub chunk_rows: i64
+    pub context: i64
+    pub request: basalt.core.LoadRequest
+}
+
+pub fn start(move file: basalt.artifact.ModelFile, move req: basalt.core.LoadRequest) -> Engine fails { basalt.core.EngineError } {
+    if req.sessions < 1 || req.max_context < 1 {
+        fail basalt.core.EngineError.InvalidConfig { field: "sessions", message: "positive session count and context required" }
+    }
+    let context = req.max_context
+    let capacity = req.sessions.to_u64()
+    let model = basalt.model.load(move file, req)?
+    let sessions: Vec<basalt.model.SessionState> = []
+    for slot in 0..capacity { sessions.push(basalt.model.make_session(model, slot, req)?) }
+    Engine { model: move model, sessions: move sessions, slots: basalt.engine.new_slots(capacity, context)?, events: [], cache: basalt.engine.checkpoints(256 * 1024 * 1024), eos: [], chunk_rows: 128, context, request: move req }
+}
+
+pub fn submit(mut engine: Engine, move prompt: Vec<i32>, params: basalt.core.SamplingParams) -> u64 fails { basalt.core.EngineError } {
+    let maximum = engine.context - prompt.len().to_i64()
+    submit_limited(mut engine, move prompt, params, maximum)
+}
+
+pub fn submit_limited(mut engine: Engine, move prompt: Vec<i32>, params: basalt.core.SamplingParams, maximum: i64) -> u64 fails { basalt.core.EngineError } {
+    if maximum <= 0 || maximum > engine.context || prompt.len() > engine.context.to_u64() - maximum.to_u64() {
+        fail basalt.core.EngineError.InvalidConfig { field: "max_new", message: "generation exceeds context" }
+    }
+    engine.slots.enqueue(move prompt, params, maximum)
+}
+
+priv fn sample(logits: Vec<f32>, history: Vec<i32>, params: basalt.core.SamplingParams, pos: i64) -> i32 fails { basalt.core.EngineError } {
+    if params.temperature <= 0.0 { return basalt.kernels.greedy(logits)?.to_i32() }
+    let seen: Vec<u64> = []
+    for token in history { if token >= 0 { seen.push(token.to_u64()) } }
+    let adjusted = basalt.kernels.penalize(logits, seen, params.repeat_penalty, params.presence_penalty, params.frequency_penalty)?
+    let probabilities = basalt.kernels.distribution(adjusted, params.temperature, if params.top_k < 0 { 0 } else { params.top_k.to_u64() }, params.top_p, params.min_p)?
+    let rng = basalt.kernels.SamplerRng { state: params.seed.wrapping_add(pos.to_u64()) }
+    basalt.kernels.draw(mut rng, probabilities)?.to_i32()
+}
+
+pub fn cancel(mut engine: Engine, id: u64) -> bool {
+    if !engine.slots.cancel(id) { return false }
+    engine.events.push(basalt.program.serve.Event { id, kind: .Done, token: .None, detail: "cancelled", position: 0 })
+    true
+}
+
+pub fn drain(mut engine: Engine) -> Vec<basalt.program.serve.Event> {
+    let events: Vec<basalt.program.serve.Event> = []
+    while engine.events.len() > 0 { events.push(engine.events.remove(0) catch { _ => break }) }
+    events
+}
+
+/// A bounded round visits each occupied slot once. Refusal does not advance
+/// positions; another slot may release room before the next round.
+pub fn tick(mut engine: Engine) fails { basalt.core.EngineError } {
+    while engine.slots.free_slot() is .Some(slot) {
+        let waiting = match engine.slots.next_waiting() { .Some(id) => id, .None => break }
+        let swapped = false
+        for r in engine.slots.requests { if r.id == waiting && r.phase == .Swapped { swapped = true } }
+        if !engine.slots.admit(waiting, slot) { break }
+        for r in mut engine.slots.requests {
+            if r.id == waiting && swapped {
+                basalt.model.restore_cells(mut engine.sessions[slot], r.cells.clone(), r.read + r.produced)?
+                basalt.model.running_restored(mut engine.sessions[slot], r.read + r.produced, r.state_head.clone())?
+            }
+        }
+    }
+    for i in 0..engine.slots.requests.len() {
+        let r = mut engine.slots.requests[i]
+        if r.phase != .Reading && r.phase != .Decoding { continue }
+        let slot = match r.slot { .Some(s) => s, .None => continue }
+        if r.phase == .Reading {
+            let end = basalt.engine.next_grid_end(r.read, r.prompt.len().to_i64(), engine.chunk_rows)
+            if end <= r.read { r.phase = .Decoding; continue }
+            let tokens: Vec<i32> = []
+            for j in r.read.to_u64()..end.to_u64() { tokens.push(r.prompt[j]) }
+            let pre = basalt.core.PrefillRequest { tokens: move tokens, pos: r.read, rows_after: end, total_tokens: r.prompt.len().to_i32(), more: end < r.prompt.len().to_i64(), chunk_rows: (end - r.read).to_i32(), beside: engine.slots.capacity > 1, between: false, others: engine.slots.requests.len() > 1, next_tokens: [] }
+            let result = basalt.model.prefill_chunk(mut engine.model, mut engine.sessions[slot], move pre)?
+            if result.status == .Refused {
+                engine.events.push(basalt.program.serve.Event { id: r.id, kind: .Waiting, token: .None, detail: result.message, position: r.read })
+                continue
+            }
+            if result.status != .Ok {
+                r.phase = .Failed
+                engine.events.push(basalt.program.serve.Event { id: r.id, kind: .Error, token: .None, detail: result.message, position: r.read })
+                continue
+            }
+            r.read = end
+            engine.events.push(basalt.program.serve.Event { id: r.id, kind: .Prompt, token: .None, detail: "", position: end })
+            if end == r.prompt.len().to_i64() {
+                r.phase = .Decoding
+                let first = sample(result.logits, r.prompt, r.params, end)?
+                let sampled = basalt.core.Result { status: .Ok, message: "", next_token: .Some(first), row_tokens: [], logits: [], tree_accepted: .None }
+                let committed = basalt.program.serve.commit(r.clone(), move sampled, engine.eos)?
+                r.history = committed.request.history
+                r.phase = committed.request.phase
+                r.produced = committed.request.produced
+                r.finish = committed.request.finish
+                for event in committed.events { engine.events.push(event) }
+                if r.phase == .Finished { r.slot = .None }
+            }
+            continue
+        }
+        let history: Vec<i32> = []
+        for t in r.prompt { history.push(t) }
+        for t in r.history { history.push(t) }
+        let tokens: Vec<i32> = [r.history[r.history.len() - 1]]
+        let dec = basalt.core.DecodeRequest { tokens: move tokens, pos: r.read + r.produced - 1, want_next_token: true, want_row_tokens: false, want_logits: false, sampling: .Some(r.params), history: move history, history_len: (r.prompt.len() + r.history.len()).to_i32(), drawn_drafts: false, want_tree_accepted: true }
+        let result = basalt.model.decode_window(mut engine.model, mut engine.sessions[slot], move dec)?
+        let committed = basalt.program.serve.commit(r.clone(), move result, engine.eos)?
+        r.history = committed.request.history
+        r.phase = committed.request.phase
+        r.produced = committed.request.produced
+        r.offered = committed.request.offered
+        r.accepted = committed.request.accepted
+        r.finish = committed.request.finish
+        for event in committed.events { engine.events.push(event) }
+        if r.phase == .Finished || r.phase == .Failed { r.slot = .None }
+    }
+}

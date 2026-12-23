@@ -71,6 +71,8 @@ pub fn load(move file: basalt.artifact.ModelFile, req: basalt.core.LoadRequest) 
     let embed_scale = real(file, "embedding_scale")?
     let rope_full = real(file, "rope.freq_base")?
     let rope_swa = real(file, "rope.freq_base_swa")?
+    if embed_scale <= 0.0 || rope_full <= 0.0 || rope_swa <= 0.0 { fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid embedding or rotary scale" } }
+    if experts > 0 { fail basalt.core.EngineError.Unsupported { feature: "Gemma 4 native expert blobs require the expert layout decoder" } }
     if softcap <= 0.0 || epsilon <= 0.0 || partial_rotary < 0.0 || partial_rotary > 1.0 {
         fail basalt.core.EngineError.Malformed { area: "gemma4", message: "invalid norm, RoPE or softcap" }
     }

@@ -1,0 +1,14 @@
+namespace basalt.models.gemma4
+
+test "Gemma sliding cache float encoding preserves signed values" {
+    let values: Vec<f32> = [1.5, -2.25, 0.0]
+    let bytes = encode_float(values)
+    assert bytes.len() == 12
+    let restored = decode_float(bytes)?
+    assert restored == [1.5, -2.25, 0.0]
+}
+test "Gemma cache rejects truncated float cells" {
+    let bytes: Vec<u8> = [0, 0, 128]
+    let result = decode_float(bytes)
+    assert result is .Err(_)
+}

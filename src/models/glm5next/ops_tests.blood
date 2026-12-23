@@ -20,6 +20,16 @@ test "mHC Sinkhorn balances a positive four stream matrix" {
     let balanced = sinkhorn(mut coefficients, 4, 20, 0.000001)
     assert balanced[0] + balanced[1] + balanced[2] + balanced[3] > 0.999
 }
+test "KDA head-major state keeps heads isolated and decays old cells" {
+    let old: Vec<f32> = [2.0, 7.0]
+    let q: Vec<f32> = [2.0, 3.0]
+    let k: Vec<f32> = [3.0, 2.0]
+    let v: Vec<f32> = [2.0, 4.0]
+    let gates: Vec<f32> = [0.5, 0.25]
+    let (state, output) = kda_heads(mut old, q, k, v, gates, 2, 1) catch { _ => assert false }
+    assert state[0] == 7.0 && state[1] == 9.75
+    assert output[0] == 14.0 && output[1] == 29.25
+}
 test "indexer chooses the highest scoring pool" {
     let query: Vec<f32> = [1.0, 0.0]
     let pools: Vec<f32> = [0.0, 8.0, 3.0, 0.0, 2.0, 1.0]

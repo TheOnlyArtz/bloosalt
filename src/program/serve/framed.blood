@@ -1,0 +1,41 @@
+namespace basalt.program.serve
+
+/// A frame header never consumes more or fewer than its advertised byte count.
+pub enum Frame {
+    Text { slot: Option<u64>, batch: bool, limit: i64, payload: Vec<u8> }
+    Image { slot: Option<u64>, batch: bool, limit: i64, payload: Vec<u8> }
+}
+
+priv fn positive(text: str) -> i64 fails { basalt.core.EngineError } {
+    if text.is_empty() { fail basalt.core.EngineError.Malformed { area: "frame", message: "missing number" } }
+    let n: i64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < '0' || b > '9' || n > (std.i64.MAX - (b - '0').to_i64()) / 10 {
+            fail basalt.core.EngineError.Malformed { area: "frame", message: "invalid number" }
+        }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    n
+}
+
+pub fn parse_frame(header: str, move body: Vec<u8>) -> Frame fails { basalt.core.EngineError } {
+    let fields = header.split(" ")
+    if fields.len() < 3 { fail basalt.core.EngineError.Malformed { area: "frame", message: "short header" } }
+    let name = fields[0]
+    let text = name == "GENT" || name == "SGENT" || name == "BGENT"
+    let image = name == "GENI" || name == "SGENI" || name == "BGENI"
+    if !text && !image { fail basalt.core.EngineError.Malformed { area: "frame", message: "unknown frame" } }
+    let batch = name == "BGENT" || name == "BGENI"
+    let slotted = batch || name == "SGENT" || name == "SGENI"
+    let index: u64 = if slotted { 2 } else { 1 }
+    if fields.len() != index + 2 { fail basalt.core.EngineError.Malformed { area: "frame", message: "unexpected options or missing size" } }
+    let slot: Option<u64> = if slotted { .Some(positive(fields[1])?.to_u64()) } else { .None }
+    let limit = positive(fields[index])?
+    let bytes = positive(fields[index + 1])?
+    if limit <= 0 || bytes <= 0 || bytes.to_u64() != body.len() {
+        fail basalt.core.EngineError.Malformed { area: "frame", message: "limit or payload byte count mismatch" }
+    }
+    if text { .Text { slot, batch, limit, payload: move body } }
+    else { .Image { slot, batch, limit, payload: move body } }
+}

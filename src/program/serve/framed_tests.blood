@@ -1,0 +1,19 @@
+namespace basalt.program.serve
+
+test "framed text preserves slot, limit and exact payload" {
+    match parse_frame("BGENT 2 8 3", [97, 98, 99])? {
+        .Text { slot, batch, limit, payload } => {
+            assert slot == .Some(2)
+            assert batch
+            assert limit == 8
+            assert payload[1] == 98
+        }
+        _ => assert false
+    }
+}
+
+test "framed request rejects truncated bodies and trailing headers" {
+    assert (try { parse_frame("GENT 8 4", [1, 2]) }).is_err()
+    assert (try { parse_frame("SGENI 1 8 2 junk", [1, 2]) }).is_err()
+    assert (try { parse_frame("GENT 8 0", []) }).is_err()
+}

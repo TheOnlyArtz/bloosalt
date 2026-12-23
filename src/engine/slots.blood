@@ -35,14 +35,14 @@ pub fn new_slots(capacity: u64, context: i64) -> Slots fails { basalt.core.Engin
     Slots { requests: [], capacity, next_id: 1, preemptions: 0, context }
 }
 
-pub fn Slots.enqueue(mut slots: Slots, prompt: Vec<i32>, params: basalt.core.SamplingParams, maximum: i64) -> u64 fails { basalt.core.EngineError } {
+pub fn Slots.enqueue(mut slots: Slots, move prompt: Vec<i32>, params: basalt.core.SamplingParams, maximum: i64) -> u64 fails { basalt.core.EngineError } {
     if prompt.len() == 0 || maximum < 0 || prompt.len() > slots.context.to_u64() {
         fail basalt.core.EngineError.InvalidConfig { field: "prompt", message: "empty, negative limit or exceeds context" }
     }
     if slots.next_id == std.u64.MAX { fail basalt.core.EngineError.Overflow { operation: "request sequence" } }
     let id = slots.next_id
     slots.next_id += 1
-    slots.requests.push(Request { id, prompt, history: [], params, maximum, read: 0, produced: 0, slot: .None, phase: .Queued, cells: [], state_head: [], finish: "", offered: 0, accepted: 0 })
+    slots.requests.push(Request { id, prompt: move prompt, history: [], params, maximum, read: 0, produced: 0, slot: .None, phase: .Queued, cells: [], state_head: [], finish: "", offered: 0, accepted: 0 })
     id
 }
 
@@ -69,11 +69,11 @@ pub fn Slots.free_slot(slots: Slots) -> Option<u64> {
 }
 
 /// Preserve the saved running state and all cells while swapping; no re-prefill on resume.
-pub fn Slots.preempt(mut slots: Slots, id: u64, cells: Vec<basalt.core.ConversationKv>, head: Vec<u8>) -> bool {
+pub fn Slots.preempt(mut slots: Slots, id: u64, move cells: Vec<basalt.core.ConversationKv>, move head: Vec<u8>) -> bool {
     for r in mut slots.requests {
         if r.id == id && (r.phase == .Reading || r.phase == .Decoding) {
-            r.cells = cells
-            r.state_head = head
+            r.cells = move cells
+            r.state_head = move head
             r.phase = .Swapped
             r.slot = .None
             slots.preemptions += 1
