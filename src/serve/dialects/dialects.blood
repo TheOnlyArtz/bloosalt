@@ -9,10 +9,10 @@ pub fn stops(family: Family) -> Vec<str> {
     match family {
         .Qwen | .Qwen4 => ["<|im_end|>", "<|endoftext|>"],
         .DeepSeek41 => ["<｜end▁of▁sentence｜>"],
-        .Gemma4 => ["<end_of_turn>", "<eos>", "<start_of_turn>user"],
+        .Gemma4 => ["<end_of_turn>", "<eos>", "<|tool_response>"],
         .Glm5Next => ["<|endoftext|>", "<|user|>", "<|observation|>"],
         .Hy4Flash => ["<｜end▁of▁sentence｜>"],
-        .Inkling2 => ["<|fim_suffix|>"],
+        .Inkling2 => ["<|im_end|>"],
         .Ernie55 => ["<|end_of_sentence|>", "<|mask|>"]
     }
 }
@@ -50,7 +50,7 @@ pub fn render(family: Family, messages: [Message], thinking: bool) -> Vec<basalt
         segments.push(basalt.tokenizer.Segment { text: turn_end(family), allow_special: true })
     }
     segments.push(basalt.tokenizer.Segment { text: turn_start(family, "assistant"), allow_special: true })
-    if !thinking && (family is .Qwen | .Qwen4) { segments.push(basalt.tokenizer.Segment { text: "<think></think>" , allow_special: true }) }
+    if !thinking && (family is .Qwen | .Qwen4) { segments.push(basalt.tokenizer.Segment { text: "<think></think>", allow_special: true }) }
     segments
 }
 
@@ -84,4 +84,102 @@ pub fn parse_qwen_reply(text: str) -> Reply {
         body = remaining[close + 12..].to_owned()
     }
     Reply { answer, reasoning, calls, finished: true }
+}
+
+priv fn find_or_end(text: str, needle: str) -> u64 {
+    try { std.text.find(text, needle) } catch { _ => text.len() }
+}
+
+/// The partial flag leaves an unfinished control sequence buffered for the next stream chunk.
+pub struct ReplyStream { pub family: Family, pub buffer: str }
+pub fn stream_begin(family: Family) -> ReplyStream { ReplyStream { family, buffer: "" } }
+pub fn stream_push(mut state: ReplyStream, chunk: str) -> Reply {
+    state.buffer.push(chunk)
+    parse_reply(state.family, state.buffer, false)
+}
+pub fn stream_finish(state: ReplyStream) -> Reply { parse_reply(state.family, state.buffer, true) }
+
+pub fn parse_reply(family: Family, text: str, final: bool) -> Reply {
+    if family is .Qwen | .Qwen4 {
+        if !final {
+            if std.text.starts_with(text, "<think>") && find_or_end(text, "</think>") == text.len() {
+                return Reply { answer: "", reasoning: text[7..].to_owned(), calls: [], finished: false }
+            }
+            let at = find_or_end(text, "<tool_call>")
+            if at < text.len() && find_or_end(text[at..], "</tool_call>") == text.len() - at {
+                let reply = parse_qwen_reply(text[..at])
+                return Reply { answer: reply.answer, reasoning: reply.reasoning, calls: reply.calls, finished: false }
+            }
+        }
+        let reply = parse_qwen_reply(text)
+        return Reply { answer: reply.answer, reasoning: reply.reasoning, calls: reply.calls, finished: final }
+    }
+    let think_open = match family {
+        .Gemma4 => "<|channel>thought\n",
+        .Ernie55 => "<ernie:think>",
+        .Inkling2 => "<|content_thinking|>",
+        _ => "<think>"
+    }
+    let think_close = match family {
+        .Ernie55 => "</ernie:think>",
+        .Inkling2 => "<|im_end|>",
+        .Gemma4 => "<|channel>final\n",
+        _ => "</think>"
+    }
+    let call_open = match family {
+        .Ernie55 => "<ernie:tool_call>",
+        .Hy4Flash => "<tool_call>",
+        .Gemma4 => "<|tool_call>",
+        .Inkling2 => "<tool_call>",
+        _ => "<tool_call>"
+    }
+    let call_close = match family {
+        .Ernie55 => "</ernie:tool_call>",
+        .Gemma4 => "<tool_call|>",
+        _ => "</tool_call>"
+    }
+    let reasoning: str = ""
+    let body = text.to_owned()
+    let start = find_or_end(body, think_open)
+    if start == 0 {
+        let end = find_or_end(body, think_close)
+        if end == body.len() {
+            return Reply { answer: "", reasoning: body[think_open.len()..].to_owned(), calls: [], finished: false }
+        }
+        reasoning = body[think_open.len()..end].to_owned()
+        body = body[end + think_close.len()..].to_owned()
+    }
+    let answer: str = ""
+    let calls: Vec<ToolCall> = []
+    loop {
+        let open = find_or_end(body, call_open)
+        if open == body.len() { answer.push(body); break }
+        answer.push(body[..open])
+        let rest = body[open + call_open.len()..].to_owned()
+        let close = find_or_end(rest, call_close)
+        if close == rest.len() {
+            if final { answer.push(body[open..]) }
+            return Reply { answer, reasoning, calls, finished: false }
+        }
+        let payload = std.text.trim(rest[..close])
+        if family is .Gemma4 {
+            if std.text.starts_with(payload, "call:") {
+                let name_end = find_or_end(payload, "{")
+                calls.push(ToolCall { name: payload[5..name_end].to_owned(), arguments: payload[name_end..].to_owned() })
+            } else { answer.push(body[open..open + call_open.len() + close + call_close.len()]) }
+        } else if family is .Ernie55 {
+            let at = find_or_end(payload, "<invoke name=\"")
+            if at < payload.len() {
+                let tail = payload[at + 14..].to_owned()
+                let end = find_or_end(tail, "\"")
+                if end < tail.len() { calls.push(ToolCall { name: tail[..end].to_owned(), arguments: tail[end + 1..].to_owned() }) }
+            }
+        } else {
+            let key = find_or_end(payload, "<arg_key>")
+            let name = if key == payload.len() { std.text.trim(payload).to_owned() } else { std.text.trim(payload[..key]).to_owned() }
+            if name.len() > 0 { calls.push(ToolCall { name, arguments: payload[key..].to_owned() }) }
+        }
+        body = rest[close + call_close.len()..].to_owned()
+    }
+    Reply { answer, reasoning, calls, finished: final }
 }

@@ -56,6 +56,20 @@ pub fn metadata_json(file: ModelFile, key: str) -> Option<str> {
     }
     .None
 }
+/// Resolve a pack section independently of its tensor directory (PLE, Engram and draft tables).
+pub fn section_bytes(file: ModelFile, name: str) -> Vec<u8> fails { basalt.core.EngineError } {
+    for s in file.sections {
+        if s.name == name {
+            if s.shard >= file.shards.len() || s.offset > file.shards[s.shard].len() ||
+                s.bytes > file.shards[s.shard].len() - s.offset {
+                fail basalt.core.EngineError.Malformed { area: "section", message: "section outside shard" }
+            }
+            return std.slice.to_vec(file.shards[s.shard][s.offset..s.offset + s.bytes])
+        }
+    }
+    fail basalt.core.EngineError.NotFound { resource: name.to_owned() }
+}
+
 pub fn bytes(file: ModelFile, t: Tensor) -> Vec<u8> fails { basalt.core.EngineError } {
     if t.shard >= file.shards.len() { fail basalt.core.EngineError.Malformed { area: "tensor", message: "invalid shard" } }
     let data = file.shards[t.shard]

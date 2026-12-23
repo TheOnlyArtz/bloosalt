@@ -1,0 +1,82 @@
+namespace basalt.core
+
+/// Portable CPU checkpoint for a complete KV prefix and architecture-specific recurrent head.
+/// All lengths are little-endian u64; version and trailing bytes are checked on restore.
+pub struct Checkpoint { pub positions: u64, pub cells: Vec<ConversationKv>, pub head: Vec<u8> }
+
+priv fn emit_u64(mut out: Vec<u8>, n: u64) {
+    for i in 0..8 { out.push(((n >> (i * 8)) & 255).to_u8()) }
+}
+priv fn take_u64(src: [u8], mut at: u64) -> u64 fails { EngineError } {
+    if at > src.len() || src.len() - at < 8 {
+        fail EngineError.Malformed { area: "checkpoint", message: "truncated integer" }
+    }
+    let n: u64 = 0
+    for i in 0..8 { n |= src[at + i].to_u64() << (i * 8) }
+    at += 8
+    n
+}
+priv fn checked_span(src: [u8], at: u64, length: u64) fails { EngineError } {
+    if at > src.len() || length > src.len() - at {
+        fail EngineError.Malformed { area: "checkpoint", message: "truncated payload" }
+    }
+}
+
+pub fn encode_checkpoint(value: Checkpoint) -> Vec<u8> fails { EngineError } {
+    let out: Vec<u8> = [66, 75, 86, 50]
+    emit_u64(mut out, value.positions)
+    emit_u64(mut out, value.cells.len())
+    emit_u64(mut out, value.head.len())
+    for c in value.cells {
+        if c.layer < 0 || c.page_size <= 0 || c.cells < 0 || c.cells.to_u64() > value.positions {
+            fail EngineError.Malformed { area: "checkpoint", message: "invalid KV geometry" }
+        }
+        emit_u64(mut out, c.layer.to_u64())
+        emit_u64(mut out, c.page_size.to_u64())
+        emit_u64(mut out, c.cells.to_u64())
+        emit_u64(mut out, c.key.len())
+        emit_u64(mut out, c.value.len())
+        for b in c.key { out.push(b) }
+        for b in c.value { out.push(b) }
+    }
+    for b in value.head { out.push(b) }
+    out
+}
+
+pub fn decode_checkpoint(src: [u8]) -> Checkpoint fails { EngineError } {
+    if src.len() < 28 || src[0] != 66 || src[1] != 75 || src[2] != 86 || src[3] != 50 {
+        fail EngineError.Malformed { area: "checkpoint", message: "bad header or version" }
+    }
+    let positions = take_u64(src, 4)?
+    let count = take_u64(src, 12)?
+    let head_bytes = take_u64(src, 20)?
+    let at: u64 = 28
+    let cells: Vec<ConversationKv> = []
+    if count > (src.len() - at) / 40 {
+        fail EngineError.Malformed { area: "checkpoint", message: "truncated KV directory" }
+    }
+    for _ in 0..count {
+        let layer = take_u64(src, at)?
+        let page = take_u64(src, at + 8)?
+        let n = take_u64(src, at + 16)?
+        let keys = take_u64(src, at + 24)?
+        let values = take_u64(src, at + 32)?
+        at += 40
+        if layer > 2147483647 || page == 0 || page > 9223372036854775807 || n > positions || n > 9223372036854775807 {
+            fail EngineError.Malformed { area: "checkpoint", message: "invalid KV geometry" }
+        }
+        checked_span(src, at, keys)?
+        let key = std.slice.to_vec(src[at..at + keys])
+        at += keys
+        checked_span(src, at, values)?
+        let value = std.slice.to_vec(src[at..at + values])
+        at += values
+        for old in cells {
+            if old.layer == layer.to_i32() { fail EngineError.Malformed { area: "checkpoint", message: "duplicate KV layer" } }
+        }
+        cells.push(ConversationKv { layer: layer.to_i32(), page_size: page.to_i64(), cells: n.to_i64(), key, value })
+    }
+    checked_span(src, at, head_bytes)?
+    if head_bytes != src.len() - at { fail EngineError.Malformed { area: "checkpoint", message: "trailing bytes" } }
+    Checkpoint { positions, cells, head: std.slice.to_vec(src[at..at + head_bytes]) }
+}

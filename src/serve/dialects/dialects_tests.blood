@@ -8,6 +8,18 @@ test "Qwen reply separates thinking and the answer" {
     let r = parse_qwen_reply("<think>reason</think>answer")
     assert r.reasoning == "reason" && r.answer == "answer"
 }
+test "GLM reply keeps reasoning and extracts a finished tool block" {
+    let r = parse_reply(.Glm5Next, "<think>plan</think>answer<tool_call>lookup<arg_key>q</arg_key><arg_value>x</arg_value></tool_call>", true)
+    assert r.reasoning == "plan" && r.answer == "answer"
+    assert r.calls.len() == 1 && r.calls[0].name == "lookup"
+}
+test "partial tool block is not advertised as a completed call" {
+    let stream = stream_begin(.Glm5Next)
+    let first = stream_push(mut stream, "answer<tool_call>lookup")
+    assert !first.finished && first.calls.len() == 0 && first.answer == "answer"
+    let last = stream_push(mut stream, "</tool_call>")
+    assert last.calls.len() == 1 && last.calls[0].name == "lookup"
+}
 test "GLM stop tokens include observation boundary" {
     let s = stops(.Glm5Next)
     assert s[2] == "<|observation|>"

@@ -1,0 +1,17 @@
+namespace basalt.tokenizer
+
+test "Qwen pretokenizer splits individual digits and retains leading spaces on words" {
+    assert std.slice.eq(boundaries(b" hi42!", "qwen35")?, [3u64, 4, 5, 6])
+}
+test "GLM pretokenizer groups at most three digits" {
+    assert std.slice.eq(boundaries(b"12345", "glm4")?, [3u64, 5])
+}
+test "Unicode category table distinguishes Han letters and combining marks" {
+    assert (category(0x4E2Du32) & 4) != 0
+    assert (category(0x301u32) & 16) != 0
+    assert (category(0x660u32) & 2) != 0
+}
+test "Unicode pretokenizer keeps combining mark in Qwen words but not GLM words" {
+    assert std.slice.eq(boundaries(b"e\xCC\x81x", "qwen35")?, [4u64])
+    assert std.slice.eq(boundaries(b"e\xCC\x81x", "glm4")?, [1u64, 4])
+}

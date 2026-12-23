@@ -7,17 +7,70 @@ pub fn open(paths: Vec<str>) -> ModelFile needs { std.sys.Fs } fails { basalt.co
     let tensors: Vec<Tensor> = []
     let metadata: Vec<Metadata> = []
     let sections: Vec<Section> = []
+    let split_numbers: Vec<Option<u64>> = []
+    let split_indices: Vec<Option<u64>> = []
+    let split_totals: Vec<Option<u64>> = []
+    let first_arch = false
     for path in paths {
         let data = std.sys.Fs.read(path) catch {
             std.sys.IoError { .. } => fail basalt.core.EngineError.Io { path: path.clone(), message: "cannot read model file" }
         }
         let shard = shards.len()
+        let shard_meta: Vec<Metadata> = []
         if data.len() >= 8 && data[0] == 'B' && data[1] == 'A' && data[2] == 'S' {
-            parse_pack(data, shard, mut sections, mut tensors, mut metadata)?
+            parse_pack(data, shard, mut sections, mut tensors, mut shard_meta)?
         } else {
-            parse_gguf(data, shard, mut tensors, mut metadata)?
+            parse_gguf(data, shard, mut tensors, mut shard_meta)?
         }
+        split_numbers.push(shard_number(shard_meta, "split.count"))
+        split_indices.push(shard_number(shard_meta, "split.no"))
+        split_totals.push(shard_number(shard_meta, "split.tensors.count"))
+        if shard == 0 { first_arch = shard_text(shard_meta, "general.architecture") != .None }
+        for entry in shard_meta { metadata.push(entry.clone()) }
         shards.push(data)
     }
+    // Split metadata belongs to the first shard; later shards may omit architecture.
+    let split_count = split_numbers[0]
+    if split_count is .Some(n) {
+        if n != shards.len() || n == 0 || split_indices[0] != .Some(0) {
+            fail basalt.core.EngineError.Malformed { area: "GGUF", message: "incomplete or unordered split model" }
+        }
+        let total = split_totals[0] ?? fail basalt.core.EngineError.Malformed { area: "GGUF", message: "missing split tensor count" }
+        if total != tensors.len() {
+            fail basalt.core.EngineError.Malformed { area: "GGUF", message: "split tensor count mismatch" }
+        }
+        if !first_arch {
+            fail basalt.core.EngineError.Malformed { area: "GGUF", message: "missing first-shard architecture" }
+        }
+        for i in 1..shards.len() {
+            if split_numbers[i] != .Some(n) ||
+                split_indices[i] != .Some(i) ||
+                split_totals[i] != .Some(total) {
+                fail basalt.core.EngineError.Malformed { area: "GGUF", message: "foreign split shard" }
+            }
+        }
+    } else if shards.len() > 1 && sections.len() == 0 {
+        fail basalt.core.EngineError.Malformed { area: "GGUF", message: "multiple shards without split metadata" }
+    }
     ModelFile { shards, tensors, metadata, sections }
+}
+
+priv fn shard_number(entries: [Metadata], key: str) -> Option<u64> {
+    for entry in entries {
+        if entry.key == key {
+            return match entry.value {
+                .Unsigned(n) => .Some(n),
+                .Signed(n) if n >= 0 => .Some(n.to_u64()),
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn shard_text(entries: [Metadata], key: str) -> Option<str> {
+    for entry in entries {
+        if entry.key == key && entry.value is .String(s) { return .Some(s.clone()) }
+    }
+    .None
 }

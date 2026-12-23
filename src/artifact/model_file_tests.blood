@@ -1,5 +1,11 @@
 namespace basalt.artifact
 
+test "named pack sections slice their own shard" {
+    let file = ModelFile { shards: [[1, 2, 3], [9, 8, 7, 6]], tensors: [], metadata: [], sections: [Section { name: "engram", shard: 1, offset: 1, bytes: 2 }] }
+    assert section_bytes(file, "engram")? == [8, 7]
+    assert (try { section_bytes(file, "missing") }) is .Err(basalt.core.EngineError.NotFound { .. })
+}
+
 test "a missing tensor reports not found" {
     let file = ModelFile { shards: [], tensors: [], metadata: [], sections: [] }
     let result = try { tensor(file, "missing") }

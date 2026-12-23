@@ -1,0 +1,20 @@
+namespace basalt.core
+
+test "KV and recurrent bytes survive a checkpoint roundtrip" {
+    let original = Checkpoint { positions: 12, cells: [ConversationKv { layer: 3, page_size: 64, cells: 12, key: [1, 0, 255], value: [9, 8] }], head: [42, 0, 13] }
+    let wire = encode_checkpoint(original)?
+    let restored = decode_checkpoint(wire)?
+    assert restored.positions == 12
+    assert restored.cells.len() == 1
+    assert restored.cells[0].layer == 3
+    assert restored.cells[0].key == [1, 0, 255]
+    assert restored.cells[0].value == [9, 8]
+    assert restored.head == [42, 0, 13]
+}
+
+test "a truncated checkpoint cannot restore partial session state" {
+    let original = Checkpoint { positions: 1, cells: [ConversationKv { layer: 0, page_size: 16, cells: 1, key: [7], value: [8] }], head: [3] }
+    let wire = encode_checkpoint(original)?
+    let truncated = std.slice.to_vec(wire[0..wire.len() - 1])
+    assert (try { decode_checkpoint(truncated) }) is .Err(_)
+}

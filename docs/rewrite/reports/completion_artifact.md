@@ -1,0 +1,5 @@
+# Artifact and language agent 2 — integration status
+
+Static source changes only; Blood was not installed or run. Added a versioned, bounds-checked CPU KV/recurrent checkpoint wire format in `src/core/checkpoint.blood`, with roundtrip and truncation tests. Artifact opening now validates `split.count`, zero-based `split.no`, `split.tensors.count`, first-shard architecture, and complete ordered shard sets; pack named sections can be extracted by name through `section_bytes` with bounds checks and a test.
+
+Cross-area seams: model-family save/restore and the serving continuation engine must call `encode_checkpoint`/`decode_checkpoint` and apply KV plus recurrent bytes together; no caller is yet wired. The parser still reads entire shard files into RAM and cannot process huge packs by range. CPU quant decoder still rejects some supported tensor layouts; JPEG/PNG, multimodal encoder forward, GPU expert transfer, direct file I/O, and serving remain unfinished. Do not advertise these as implemented. Multi-pack shard metadata policy is separate from GGUF split metadata. The foundation manifest and model-family sources are outside this agent's ownership.

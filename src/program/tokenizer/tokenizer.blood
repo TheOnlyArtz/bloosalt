@@ -63,13 +63,15 @@ pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre
     for _ in 0..256 { byte_ids.push(-1) }
     for i in 0..tokens.len() {
         let ty = if i < types.len() { types[i] } else { 0 }
-        let bytes: Vec<u8> = if ty == 3 || ty == 4 { std.slice.to_vec(tokens[i]) } else { unspell(tokens[i]) }
+        let bytes: Vec<u8> = if ty == 3 || ty == 4 || sentencepiece { std.slice.to_vec(tokens[i]) } else { unspell(tokens[i]) }
         if sentencepiece && ty == 6 {
             let name: [u8] = tokens[i]
             if name.len() != 6 || name[0] != '<' || name[1] != '0' || name[2] != 'x' || name[5] != '>' || hex_digit(name[3]) < 0 || hex_digit(name[4]) < 0 { fail basalt.core.EngineError.Tokenizer { message: "invalid byte fallback" } }
             let value = (hex_digit(name[3]) * 16 + hex_digit(name[4])).to_u8()
             raw.push([value])
             byte_ids[value.to_u64()] = i.to_i32()
+        } else if sentencepiece && std.slice.eq(bytes, b"▁") {
+            raw.push(b" ")
         } else { raw.push(move bytes) }
         kinds.push(ty)
     }
@@ -85,8 +87,8 @@ pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre
     for line in merge_lines {
         let parts = std.text.split(line, " ")
         if parts.len() != 2 { fail basalt.core.EngineError.Tokenizer { message: "merge is not a pair" } }
-        let l = unspell(parts[0])
-        let r = unspell(parts[1])
+        let l: Vec<u8> = if sentencepiece { std.slice.to_vec(parts[0]) } else { unspell(parts[0]) }
+        let r: Vec<u8> = if sentencepiece { std.slice.to_vec(parts[1]) } else { unspell(parts[1]) }
         let left = find_id(t, l)
         let right = find_id(t, r)
         let joined = l.clone()
@@ -99,12 +101,24 @@ pub fn from_tables(tokens: Vec<str>, merge_lines: Vec<str>, types: Vec<i32>, pre
     t
 }
 
-priv fn merge_piece(t: Tokenizer, bytes: [u8], mut out: Vec<i32>) {
+priv fn merge_piece(t: Tokenizer, bytes: [u8], mut out: Vec<i32>) fails { basalt.core.EngineError } {
     if bytes.len() == 0 { return }
     if t.ignore_merges {
         let id = find_id(t, bytes)
         if id >= 0 && t.kinds[id.to_u64()] != 3 && t.kinds[id.to_u64()] != 4 { out.push(id); return }
     }
+    if !t.sentencepiece && t.pre != "none" {
+        let start: u64 = 0
+        for end in boundaries(bytes, t.pre)? {
+            merge_symbols(t, bytes[start..end], mut out)
+            start = end
+        }
+        return
+    }
+    merge_symbols(t, bytes, mut out)
+}
+
+priv fn merge_symbols(t: Tokenizer, bytes: [u8], mut out: Vec<i32>) {
     let symbols: Vec<i32> = []
     if t.sentencepiece {
         let i: u64 = 0
@@ -190,7 +204,65 @@ priv fn section(file: basalt.artifact.ModelFile, name: str) -> str fails { basal
     fail basalt.core.EngineError.NotFound { resource: name.to_owned() }
 }
 
+priv fn le64(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = n | (bytes[at + i].to_u64() << (i * 8).to_u32()) }
+    n
+}
+
+priv fn gguf_text_array(file: basalt.artifact.ModelFile, key: str) -> Vec<str> fails { basalt.core.EngineError } {
+    for meta in file.metadata {
+        if meta.key != key { continue }
+        if meta.value is .Array { element_type, count, bytes } {
+            if element_type != 8 || count > 2147483647 { fail basalt.core.EngineError.Tokenizer { message: "expected GGUF string array" } }
+            let values: Vec<str> = []
+            let at: u64 = 0
+            for _ in 0..count {
+                if at > bytes.len() || bytes.len() - at < 8 { fail basalt.core.EngineError.Tokenizer { message: "truncated GGUF string length" } }
+                let size = le64(bytes, at)
+                at += 8
+                if size > bytes.len() - at { fail basalt.core.EngineError.Tokenizer { message: "truncated GGUF string" } }
+                values.push(std.text.from_utf8_lossy(bytes[at..at + size]))
+                at += size
+            }
+            if at != bytes.len() { fail basalt.core.EngineError.Tokenizer { message: "trailing GGUF array data" } }
+            return values
+        }
+        fail basalt.core.EngineError.Tokenizer { message: "invalid GGUF tokenizer array" }
+    }
+    fail basalt.core.EngineError.NotFound { resource: key.to_owned() }
+}
+
+priv fn gguf_types(file: basalt.artifact.ModelFile) -> Vec<i32> fails { basalt.core.EngineError } {
+    for meta in file.metadata {
+        if meta.key != "tokenizer.ggml.token_type" { continue }
+        if meta.value is .Array { element_type, count, bytes } {
+            let width: u64 = if element_type == 4 { 4 } else if element_type == 5 { 4 } else { 0 }
+            if width == 0 || count > 2147483647 || count > bytes.len() / width || count * width != bytes.len() { fail basalt.core.EngineError.Tokenizer { message: "invalid GGUF token types" } }
+            let types: Vec<i32> = []
+            for i in 0..count {
+                let at = i * width
+                let value = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+                types.push(value.to_i32())
+            }
+            return types
+        }
+    }
+    []
+}
+
+pub fn load_gguf(file: basalt.artifact.ModelFile, spec: basalt.core.TokenizerSpec) -> Tokenizer fails { basalt.core.EngineError } {
+    let key = if spec.vocab_key == "" { "tokenizer.ggml.tokens" } else { spec.vocab_key }
+    let tokens = gguf_text_array(file, key)?
+    let merges = try { gguf_text_array(file, "tokenizer.ggml.merges")? } catch { _ => [] }
+    let types = gguf_types(file)?
+    let model = basalt.artifact.metadata_string(file, "tokenizer.ggml.model") ?? "gpt2"
+    let pre = basalt.artifact.metadata_string(file, "tokenizer.ggml.pre") ?? "qwen35"
+    from_tables(move tokens, move merges, move types, pre, false, model == "llama" || model == "spm")?
+}
+
 pub fn load(file: basalt.artifact.ModelFile, spec: basalt.core.TokenizerSpec) -> Tokenizer fails { basalt.core.EngineError } {
+    if file.sections.len() == 0 { return load_gguf(file, spec)? }
     let vocab = section(file, "tokenizer/vocab.json")?
     let merges = section(file, "tokenizer/merges.txt")?
     let cfg = section(file, "tokenizer/tokenizer.json")?

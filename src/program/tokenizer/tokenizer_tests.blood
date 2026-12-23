@@ -7,6 +7,11 @@ test "GPT byte alphabet maps encoded space and null back to bytes" {
 test "ordinary printable Latin one bytes do not become UTF8" {
     assert std.slice.eq(unspell("¡"), [161u8])
 }
+test "GGUF vocabulary reads length-prefixed UTF8 strings in array order" {
+    let file = basalt.artifact.ModelFile { shards: [], tensors: [], sections: [], metadata: [basalt.artifact.Metadata { key: "tokenizer.ggml.tokens", value: .Array { element_type: 8, count: 2, bytes: [1u8, 0, 0, 0, 0, 0, 0, 0, 65, 2, 0, 0, 0, 0, 0, 0, 0, 195, 169] } }] }
+    let tokens = gguf_text_array(file, "tokenizer.ggml.tokens")?
+    assert tokens.len() == 2 && tokens[0] == "A" && tokens[1] == "é"
+}
 test "merge priority is rank rather than vocabulary id" {
     let t = Tokenizer { raw: [b"a", b"b", b"c", b"ab", b"bc", b"abc"], kinds: [0, 0, 0, 0, 0, 0], merges: [Merge { left: 1, right: 2, result: 4, rank: 0 }, Merge { left: 0, right: 1, result: 3, rank: 1 }], byte_ids: [], pre: "qwen35", ignore_merges: false, sentencepiece: false }
     let ids: Vec<i32> = [4, 0]

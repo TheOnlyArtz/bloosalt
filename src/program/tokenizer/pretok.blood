@@ -1,0 +1,101 @@
+namespace basalt.tokenizer
+
+pub struct Codepoint { pub value: u32, pub end: u64, pub flags: u8 }
+
+pub fn read_cp(bytes: [u8], at: u64) -> Codepoint fails { basalt.core.EngineError } {
+    if at >= bytes.len() { fail basalt.core.EngineError.Tokenizer { message: "codepoint past text" } }
+    let first = bytes[at].to_u32()
+    let width: u64 = if first < 128 { 1 } else if first >= 194 && first < 224 { 2 } else if first < 240 && first >= 224 { 3 } else if first >= 240 && first <= 244 { 4 } else { 0 }
+    if width == 0 || width > bytes.len() - at { fail basalt.core.EngineError.Tokenizer { message: "invalid UTF-8" } }
+    let cp: u32 = if width == 1 { first } else { first & (127 >> width.to_u32()) }
+    for i in 1..width {
+        let b = bytes[at + i].to_u32()
+        if b < 128 || b >= 192 { fail basalt.core.EngineError.Tokenizer { message: "invalid UTF-8 continuation" } }
+        cp = (cp << 6) | (b & 63)
+    }
+    if (width == 2 && cp < 128) || (width == 3 && cp < 2048) || (width == 4 && cp < 65536) || cp > 1114111 || (cp >= 55296 && cp <= 57343) { fail basalt.core.EngineError.Tokenizer { message: "noncanonical UTF-8" } }
+    Codepoint { value: cp, end: at + width, flags: category(cp) }
+}
+
+priv fn lower_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+priv fn word(flags: u8, glm: bool) -> bool { (flags & 4) != 0 || (!glm && (flags & 16) != 0) }
+priv fn punct(flags: u8, glm: bool) -> bool { (flags & (8 | 4 | 2)) == 0 && (glm || (flags & 16) == 0) }
+
+/// Byte offsets for the Basalt Qwen3.5/GLM4 regex alternatives in their original priority order.
+pub fn boundaries(bytes: [u8], pre: str) -> Vec<u64> fails { basalt.core.EngineError } {
+    let ends: Vec<u64> = []
+    let glm = pre == "glm4" || pre == "glm" || pre == "glm5next"
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = read_cp(bytes, at)?
+        let end = c.end
+        if c.value == 39 && end < bytes.len() {
+            let a = lower_ascii(bytes[end])
+            if a == 's' || a == 't' || a == 'm' || a == 'd' { ends.push(end + 1); at = end + 1; continue }
+            if end + 1 < bytes.len() {
+                let b = lower_ascii(bytes[end + 1])
+                if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') { ends.push(end + 2); at = end + 2; continue }
+            }
+        }
+        if c.value != 10 && c.value != 13 && (c.flags & 2) == 0 {
+            let run: u64 = if word(c.flags, glm) { end } else if end < bytes.len() {
+                let next = read_cp(bytes, end)?
+                if word(next.flags, glm) { next.end } else { 0 }
+            } else { 0 }
+            if run != 0 {
+                at = run
+                while at < bytes.len() {
+                    let next = read_cp(bytes, at)?
+                    if !word(next.flags, glm) { break }
+                    at = next.end
+                }
+                ends.push(at)
+                continue
+            }
+        }
+        if (c.flags & 2) != 0 {
+            at = end
+            if glm {
+                let count: u64 = 1
+                while count < 3 && at < bytes.len() {
+                    let next = read_cp(bytes, at)?
+                    if (next.flags & 2) == 0 { break }
+                    at = next.end
+                    count += 1
+                }
+            }
+            ends.push(at)
+            continue
+        }
+        let probe = if c.value == 32 && end < bytes.len() { read_cp(bytes, end)? } else { c }
+        if punct(probe.flags, glm) {
+            at = probe.end
+            while at < bytes.len() {
+                let next = read_cp(bytes, at)?
+                if !punct(next.flags, glm) { break }
+                at = next.end
+            }
+            while at < bytes.len() && (bytes[at] == 10 || bytes[at] == 13) { at += 1 }
+            ends.push(at)
+            continue
+        }
+        if (c.flags & 8) != 0 {
+            let last_newline: u64 = 0
+            let last_space: u64 = at
+            while at < bytes.len() {
+                let w = read_cp(bytes, at)?
+                if (w.flags & 8) == 0 { break }
+                last_space = at
+                at = w.end
+                if w.value == 10 || w.value == 13 { last_newline = at }
+            }
+            if last_newline != 0 { at = last_newline }
+            else if at < bytes.len() && last_space >= end { at = last_space }
+            ends.push(at)
+            continue
+        }
+        at = end
+        ends.push(at)
+    }
+    ends
+}
